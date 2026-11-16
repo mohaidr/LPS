@@ -83,6 +83,14 @@ namespace Apis.AutoMapper
                 .ForMember(d => d.Payload, option => option.Ignore())
 ;
 
+            CreateMap<RetryPolicy, HttpRequestDto.RetryDto>()
+                .ForMember(d => d.If, m => m.MapFrom(s => s.If))
+                .ForMember(d => d.StopIf, m => m.MapFrom(s => s.StopIf))
+                .ForMember(d => d.MaxRetries, m => m.MapFrom(s => s.MaxRetries.HasValue ? s.MaxRetries.Value.ToString() : null))
+                .ForMember(d => d.Strategy, m => m.MapFrom(s => s.Strategy.ToString()))
+                .ForMember(d => d.DelayInMs, m => m.MapFrom(s => s.DelayInMs.HasValue ? s.DelayInMs.Value.ToString() : null))
+                .ForMember(d => d.MaxDelayInMs, m => m.MapFrom(s => s.MaxDelayInMs.HasValue ? s.MaxDelayInMs.Value.ToString() : null));
+
             // CaptureHandler -> CaptureHandlerDto
             CreateMap<LPS.Domain.LPSFlow.LPSHandlers.CaptureHandler, CaptureHandlerDto>()
                 .ForMember(d => d.To, m => m.MapFrom(s => s.To))

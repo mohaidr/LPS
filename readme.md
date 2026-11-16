@@ -49,6 +49,10 @@ Console-based failure diagnostics use standard error (`stderr`); normal status
 messages use standard output (`stdout`). The workspace Logs tab captures both
 streams from the runner process.
 
+The runtime API's `GET /api/iterations` includes configured request retry policies,
+including conditions, retry limits, delay strategy, and optional maximum delay.
+Requests without retry configuration remain without a retry policy.
+
 # ⚡ Quick Test Examples
 
 CB, CRB, and DCB modes track each in-flight batch separately. A background cleanup
