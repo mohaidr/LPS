@@ -62,6 +62,16 @@ namespace LPS.UI.Core.Build.Services
                     continue;
                 }
 
+                if (!_validator.Validate(nameof(Dto.RampDuration)))
+                {
+                    _validator.PrintValidationErrors(nameof(Dto.RampDuration));
+                    if (!string.IsNullOrWhiteSpace(_roundDto.ArrivalDelay)
+                        && AnsiConsole.Confirm("Use [green]'Ramp Duration'[/] instead of arrival delay?"))
+                        _roundDto.ArrivalDelay = null;
+                    _roundDto.RampDuration = AnsiConsole.Ask<string>("What is the [green]'Ramp Duration'[/] in seconds? Leave empty to use arrival delay.", string.Empty);
+                    continue;
+                }
+
                 if (!_validator.Validate(nameof(Dto.ArrivalDelay)))
                 {
                     if (Dto.NumberOfClients == 1.ToString())

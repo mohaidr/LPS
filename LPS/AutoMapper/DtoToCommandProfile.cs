@@ -7,9 +7,11 @@ using LPS.Domain.LPSFlow.LPSHandlers;
 using LPS.Domain.LPSRequest.LPSHttpRequest;
 using LPS.Domain.LPSSession;
 using LPS.UI.Common.DTOs;
+using LPS.UI.Common;
 using LPS.Infrastructure.Common;
 using System.Net;
 using System.Linq;
+using System.Globalization;
 
 
 namespace LPS.AutoMapper
@@ -42,7 +44,7 @@ namespace LPS.AutoMapper
                 .ForMember(dest => dest.Name, opt => opt.MapFrom(src => ResolvePlaceholderAsync<string>(src.Name).Result))
                 .ForMember(dest => dest.StartupDelay, opt => opt.MapFrom(src => ResolvePlaceholderAsync<int>(src.StartupDelay).Result))
                 .ForMember(dest => dest.NumberOfClients, opt => opt.MapFrom(src => ResolvePlaceholderAsync<int?>(src.NumberOfClients).Result))
-                .ForMember(dest => dest.ArrivalDelay, opt => opt.MapFrom(src => ResolvePlaceholderAsync<int>(src.ArrivalDelay).Result))
+                .ForMember(dest => dest.ArrivalDelay, opt => opt.MapFrom(src => ResolveArrivalDelay(src)))
                 .ForMember(dest => dest.DelayClientCreationUntilIsNeeded, opt => opt.MapFrom(src => ResolvePlaceholderAsync<bool>(src.DelayClientCreationUntilIsNeeded).Result))
                 .ForMember(dest => dest.RunInParallel, opt => opt.MapFrom(src => ResolvePlaceholderAsync<bool>(src.RunInParallel).Result))
                 .ForMember(dest => dest.RunClientsSequentially, opt => opt.MapFrom(src => ResolvePlaceholderAsync<bool>(src.RunClientsSequentially).Result))
@@ -57,7 +59,7 @@ namespace LPS.AutoMapper
                     {
                         dest.Stages = src.Stages.Select(s => new Stage(
                             ResolvePlaceholderAsync<int>(s.NumberOfClients).Result,
-                            ResolvePlaceholderAsync<int>(s.ArrivalDelay).Result,
+                            ResolveArrivalDelay(s.RampDuration, s.ArrivalDelay, s.NumberOfClients, src.RunClientsSequentially),
                             ResolvePlaceholderAsync<int>(s.StartupDelay).Result
                         )).ToList();
                     }
@@ -151,6 +153,28 @@ namespace LPS.AutoMapper
                 .ForMember(dest => dest.Id, opt => opt.Ignore()) // Ignore unmapped properties
                 .ForMember(dest => dest.IsValid, opt => opt.Ignore())
             .ForMember(dest => dest.ValidationErrors, opt => opt.Ignore());
+        }
+
+        private int ResolveArrivalDelay(RoundDto src)
+        {
+            if (!string.IsNullOrWhiteSpace(src.RampDuration) && src.Stages?.Count > 0)
+                throw new ArgumentException("Specify RampDuration on each stage instead of the round when using stages.");
+            return ResolveArrivalDelay(src.RampDuration, src.ArrivalDelay, src.NumberOfClients, src.RunClientsSequentially);
+        }
+
+        private int ResolveArrivalDelay(string? rampDuration, string? arrivalDelay, string numberOfClients, string runClientsSequentially)
+        {
+            if (string.IsNullOrWhiteSpace(rampDuration))
+                return ResolvePlaceholderAsync<int>(arrivalDelay ?? "0").Result;
+            if (!string.IsNullOrWhiteSpace(arrivalDelay))
+                throw new ArgumentException("Specify either RampDuration or ArrivalDelay, not both.");
+            if (ResolvePlaceholderAsync<bool>(runClientsSequentially).Result)
+                throw new ArgumentException("RampDuration requires concurrent clients.");
+
+            var duration = ResolvePlaceholderAsync<string>(rampDuration).Result;
+            if (!decimal.TryParse(duration, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds))
+                throw new ArgumentException("RampDuration must be a positive number of seconds.");
+            return ArrivalTiming.CalculateArrivalDelay(seconds, ResolvePlaceholderAsync<int>(numberOfClients).Result);
         }
 
         private RetryPolicy? BuildRetryPolicy(HttpRequestDto src)

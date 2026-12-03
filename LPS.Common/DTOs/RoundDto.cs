@@ -39,12 +39,17 @@ namespace LPS.UI.Common.DTOs
         }
 
         // Arrival delay (can be a variable)
-        private string _arrivalDelay;
-        public string ArrivalDelay
+        private string? _arrivalDelay;
+        public string? ArrivalDelay
         {
-            get => string.IsNullOrWhiteSpace(_arrivalDelay) ? "0" : _arrivalDelay;
+            get => string.IsNullOrWhiteSpace(_arrivalDelay)
+                ? (string.IsNullOrWhiteSpace(RampDuration) ? "0" : null)
+                : _arrivalDelay;
             set => _arrivalDelay = value;
         }
+
+        public string? RampDuration { get; set; }
+
         // Inline iterations for this round
         public List<HttpIterationDto> Iterations { get; set; }
 
@@ -79,7 +84,8 @@ namespace LPS.UI.Common.DTOs
                 BaseUrl = this.BaseUrl,
                 StartupDelay = this.StartupDelay,
                 NumberOfClients = this.NumberOfClients,
-                ArrivalDelay = this.ArrivalDelay,
+                ArrivalDelay = this._arrivalDelay,
+                RampDuration = this.RampDuration,
                 DelayClientCreationUntilIsNeeded = this.DelayClientCreationUntilIsNeeded,
                 RunInParallel = this.RunInParallel,
                 RunClientsSequentially = this.RunClientsSequentially,
@@ -95,6 +101,7 @@ namespace LPS.UI.Common.DTOs
                 {
                     NumberOfClients = s.NumberOfClients,
                     ArrivalDelay = s.ArrivalDelay,
+                    RampDuration = s.RampDuration,
                     StartupDelay = s.StartupDelay
                 }).ToList()
             };

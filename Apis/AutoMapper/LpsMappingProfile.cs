@@ -28,6 +28,7 @@ namespace Apis.AutoMapper
                 .ForMember(d => d.StartupDelay, m => m.MapFrom(s => s.StartupDelay.ToString()))
                 .ForMember(d => d.NumberOfClients, m => m.MapFrom(s => s.NumberOfClients.ToString()))
                 .ForMember(d => d.ArrivalDelay, m => m.MapFrom(s => s.ArrivalDelay.HasValue ? s.ArrivalDelay.Value.ToString() : null))
+                .ForMember(d => d.RampDuration, m => m.Ignore())
                 .ForMember(d => d.DelayClientCreationUntilIsNeeded, m => m.MapFrom(s => s.DelayClientCreationUntilIsNeeded.Value.ToString().ToLower()))
                 .ForMember(d => d.RunInParallel, m => m.MapFrom(s => s.RunInParallel.Value.ToString().ToLower()))
                 .ForMember(d => d.RunClientsSequentially, m => m.MapFrom(s => s.RunClientsSequentially.Value.ToString().ToLower()))

@@ -65,6 +65,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                             selectedRound.StartupDelay = round.StartupDelay;
                             selectedRound.NumberOfClients = round.NumberOfClients;
                             selectedRound.ArrivalDelay = round.ArrivalDelay;
+                            selectedRound.RampDuration = round.RampDuration;
                             selectedRound.DelayClientCreationUntilIsNeeded = round.DelayClientCreationUntilIsNeeded;
                             selectedRound.RunInParallel = round.RunInParallel;
                             selectedRound.RunClientsSequentially = round.RunClientsSequentially;

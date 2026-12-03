@@ -92,6 +92,7 @@ namespace LPS.UI.Core.LPSCommandLine
                 AddCaseInsensitiveAliases(DelayClientCreationOption, "--delayclientcreation");
                 AddCaseInsensitiveAliases(NumberOfClientsOption, "--numberofclients");
                 AddCaseInsensitiveAliases(ArrivalDelayOption, "--arrivaldelay");
+                AddCaseInsensitiveAliases(RampDurationOption, "--rampduration");
                 AddCaseInsensitiveAliases(RunInParallelOption, "--runinparallel");
                 AddCaseInsensitiveAliases(RunClientsSequentiallyOption, "--runClientsSequentially");
                 AddCaseInsensitiveAliases(SaveOption, "--save");
@@ -179,6 +180,9 @@ namespace LPS.UI.Core.LPSCommandLine
             {
                 IsRequired = false
             };
+
+            public static Option<string?> RampDurationOption { get; } = new Option<string?>(
+                "--rampduration", "Seconds over which to distribute client arrivals; mutually exclusive with --arrivaldelay");
 
             public static Option<string> DelayClientCreationOption { get; } = new Option<string>(
                 name: "--delayclientcreation",
@@ -601,6 +605,7 @@ namespace LPS.UI.Core.LPSCommandLine
                 AddCaseInsensitiveAliases(DelayClientCreation, "--delayclientcreation");
                 AddCaseInsensitiveAliases(NumberOfClientsOption, "--numberofclients");
                 AddCaseInsensitiveAliases(ArrivalDelayOption, "--arrivaldelay");
+                AddCaseInsensitiveAliases(RampDurationOption, "--rampduration");
                 AddCaseInsensitiveAliases(RunInParallel, "--runinparallel");
                 AddCaseInsensitiveAliases(RunClientsSequentially, "--runClientsSequentially");
                 AddCaseInsensitiveAliases(TagOption, "--tag");
@@ -645,6 +650,9 @@ namespace LPS.UI.Core.LPSCommandLine
             {
                 IsRequired = false
             };
+
+            public static Option<string?> RampDurationOption { get; } = new Option<string?>(
+                "--rampduration", "Seconds over which to distribute client arrivals; mutually exclusive with --arrivaldelay");
 
             public static Option<string> DelayClientCreation { get; } = new Option<string>(
                name: "--delayclientcreation",

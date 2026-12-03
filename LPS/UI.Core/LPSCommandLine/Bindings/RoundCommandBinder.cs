@@ -21,13 +21,15 @@ namespace LPS.UI.Core.LPSCommandLine.Bindings
         Option<string>? delayClientCreationOption = null,
         Option<string?>? runInParallerOption = null,
         Option<string?>? runClientsSequentiallyOption = null,
-        Option<IList<string>>? tagOption = null) : BinderBase<RoundDto>
+        Option<IList<string>>? tagOption = null,
+        Option<string?>? rampDurationOption = null) : BinderBase<RoundDto>
     {
         private readonly Option<string> _roundNameOption = roundNameOption ?? CommandLineOptions.LPSRoundCommandOptions.RoundNameOption;
         private readonly Option<string> _baseUrlOption = baseUrlOption ?? CommandLineOptions.LPSRoundCommandOptions.BaseUrlOption;
         private readonly Option<string> _startupDelayOption = startupDelayOption ?? CommandLineOptions.LPSRoundCommandOptions.StartupDelayOption;
         private readonly Option<string> _numberOfClientsOption = numberOfClientsOption ?? CommandLineOptions.LPSRoundCommandOptions.NumberOfClientsOption;
         private readonly Option<string> _arrivalDelayOption = arrivalDelayOption ?? CommandLineOptions.LPSRoundCommandOptions.ArrivalDelayOption;
+        private readonly Option<string?> _rampDurationOption = rampDurationOption ?? CommandLineOptions.LPSRoundCommandOptions.RampDurationOption;
         private readonly Option<string> _delayClientCreationOption = delayClientCreationOption ?? CommandLineOptions.LPSRoundCommandOptions.DelayClientCreation;
         private readonly Option<string?> _runInParallerOption = runInParallerOption ?? CommandLineOptions.LPSRoundCommandOptions.RunInParallel;
         private readonly Option<string?> _runClientsSequentiallyOption = runClientsSequentiallyOption ?? CommandLineOptions.LPSRoundCommandOptions.RunClientsSequentially;
@@ -41,6 +43,7 @@ namespace LPS.UI.Core.LPSCommandLine.Bindings
                 StartupDelay = bindingContext.ParseResult.GetValueForOption(_startupDelayOption),
                 NumberOfClients = bindingContext.ParseResult.GetValueForOption(_numberOfClientsOption),
                 ArrivalDelay = bindingContext.ParseResult.GetValueForOption(_arrivalDelayOption),
+                RampDuration = bindingContext.ParseResult.GetValueForOption(_rampDurationOption),
                 DelayClientCreationUntilIsNeeded = bindingContext.ParseResult.GetValueForOption(_delayClientCreationOption),
                 RunInParallel = bindingContext.ParseResult.GetValueForOption(_runInParallerOption),
                 RunClientsSequentially = bindingContext.ParseResult.GetValueForOption(_runClientsSequentiallyOption),

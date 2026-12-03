@@ -36,6 +36,7 @@ namespace LPS.UI.Core.LPSCommandLine.Bindings
         private Option<string> _iterationModeOption;
         private Option<string> _numberOfClientsOption;
         private Option<string?> _arrivalDelayOption;
+        private Option<string?> _rampDurationOption;
         private Option<string> _delayClientCreationOption;
         private Option<string> _runInParallerOption;
         private Option<string> _runClientsSequentiallyOption;
@@ -71,13 +72,15 @@ namespace LPS.UI.Core.LPSCommandLine.Bindings
             Option<IList<string>>? failureRuleOption = null,
             Option<IList<string>>? terminationRuleOption = null,
             Option<string?>? clientCertificatePathOption = null,
-            Option<string?>? clientCertificatePasswordOption = null)
+            Option<string?>? clientCertificatePasswordOption = null,
+            Option<string?>? rampDurationOption = null)
         {
             _nameOption = nameOption ?? CommandLineOptions.LPSCommandOptions.PlanNameOption;
             _roundNameOption = roundNameOption ?? CommandLineOptions.LPSCommandOptions.RoundNameOption;
             _startupDelayOption = startupDelayOption ?? CommandLineOptions.LPSCommandOptions.StartupDelayOption;
             _numberOfClientsOption = numberOfClientsOption ?? CommandLineOptions.LPSCommandOptions.NumberOfClientsOption;
             _arrivalDelayOption = arrivalDelayOption ?? CommandLineOptions.LPSCommandOptions.ArrivalDelayOption;
+            _rampDurationOption = rampDurationOption ?? CommandLineOptions.LPSCommandOptions.RampDurationOption;
             _delayClientCreationOption = delayClientCreationOption ?? CommandLineOptions.LPSCommandOptions.DelayClientCreationOption;
             _runInParallerOption = runInParallerOption ?? CommandLineOptions.LPSCommandOptions.RunInParallelOption;
             _runClientsSequentiallyOption = runClientsSequentiallyOption ?? CommandLineOptions.LPSCommandOptions.RunClientsSequentiallyOption;
@@ -124,6 +127,7 @@ namespace LPS.UI.Core.LPSCommandLine.Bindings
                         StartupDelay = bindingContext.ParseResult.GetValueForOption(_startupDelayOption),
                         NumberOfClients = bindingContext.ParseResult.GetValueForOption(_numberOfClientsOption),
                         ArrivalDelay = bindingContext.ParseResult.GetValueForOption(_arrivalDelayOption),
+                        RampDuration = bindingContext.ParseResult.GetValueForOption(_rampDurationOption),
                         DelayClientCreationUntilIsNeeded = bindingContext.ParseResult.GetValueForOption(_delayClientCreationOption),
                         RunInParallel = bindingContext.ParseResult.GetValueForOption(_runInParallerOption),
                         RunClientsSequentially = bindingContext.ParseResult.GetValueForOption(_runClientsSequentiallyOption),

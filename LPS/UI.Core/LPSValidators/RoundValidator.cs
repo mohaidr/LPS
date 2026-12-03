@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using FluentValidation;
 using LPS.UI.Common.DTOs;
+using LPS.UI.Common;
+using System.Globalization;
 
 namespace LPS.UI.Core.LPSValidators
 {
@@ -79,6 +81,18 @@ namespace LPS.UI.Core.LPSValidators
             })
             .WithMessage("The 'Arrival Delay' must be greater than or equal to 0 or a placeholder starting with '$'");
 
+            RuleFor(dto => dto.RampDuration)
+                .Must(IsValidRampDuration)
+                .WithMessage("The 'Ramp Duration' must be a positive number of seconds or a placeholder starting with '$'")
+                .Must((dto, value) => string.IsNullOrWhiteSpace(value) || string.IsNullOrWhiteSpace(dto.ArrivalDelay))
+                .WithMessage("Specify either 'Ramp Duration' or 'Arrival Delay', not both")
+                .Must((dto, value) => string.IsNullOrWhiteSpace(value) || dto.Stages == null || dto.Stages.Count == 0)
+                .WithMessage("Specify 'Ramp Duration' on each stage instead of the round when using stages")
+                .Must((dto, value) => string.IsNullOrWhiteSpace(value) || !string.Equals(dto.RunClientsSequentially, "true", StringComparison.OrdinalIgnoreCase))
+                .WithMessage("'Ramp Duration' cannot be combined with sequential clients")
+                .Must((dto, value) => HasSupportedArrivalDelay(value, dto.NumberOfClients))
+                .WithMessage("The calculated 'Arrival Delay' exceeds the supported range");
+
             RuleFor(dto => dto.DelayClientCreationUntilIsNeeded)
                 .Must(value =>
                 {
@@ -108,6 +122,9 @@ namespace LPS.UI.Core.LPSValidators
 
             // Validate stages if provided
             RuleForEach(dto => dto.Stages)
+                .Must((dto, stage) => string.IsNullOrWhiteSpace(stage.RampDuration)
+                    || !string.Equals(dto.RunClientsSequentially, "true", StringComparison.OrdinalIgnoreCase))
+                .WithMessage("Stage 'RampDuration' cannot be combined with sequential clients")
                 .ChildRules(stage =>
                 {
                     stage.RuleFor(s => s.NumberOfClients)
@@ -119,12 +136,41 @@ namespace LPS.UI.Core.LPSValidators
                         .Must(v => string.IsNullOrEmpty(v) || v.StartsWith("$") || (int.TryParse(v, out int n) && n >= 0))
                         .WithMessage("Stage 'ArrivalDelay' must be a non-negative integer or a placeholder starting with '$'");
 
+                    stage.RuleFor(s => s.RampDuration)
+                        .Must(IsValidRampDuration)
+                        .WithMessage("Stage 'RampDuration' must be a positive number of seconds or a placeholder starting with '$'")
+                        .Must((s, value) => string.IsNullOrWhiteSpace(value) || string.IsNullOrWhiteSpace(s.ArrivalDelay))
+                        .WithMessage("Specify either stage 'RampDuration' or 'ArrivalDelay', not both")
+                        .Must((s, value) => HasSupportedArrivalDelay(value, s.NumberOfClients))
+                        .WithMessage("The calculated stage 'ArrivalDelay' exceeds the supported range");
+
                     stage.RuleFor(s => s.StartupDelay)
                         .Must(v => string.IsNullOrEmpty(v) || v.StartsWith("$") || (int.TryParse(v, out int n) && n >= 0))
                         .WithMessage("Stage 'StartupDelay' must be a non-negative integer or a placeholder starting with '$'");
                 })
                 .When(dto => dto.Stages != null && dto.Stages.Count > 0);
         }
+
+        private static bool IsValidRampDuration(string? value) =>
+            string.IsNullOrWhiteSpace(value) || value.StartsWith("$")
+            || (decimal.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds > 0);
+
+        private static bool HasSupportedArrivalDelay(string? duration, string clientsValue)
+        {
+            if (!decimal.TryParse(duration, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) || seconds <= 0
+                || !int.TryParse(clientsValue, out var clients) || clients <= 0)
+                return true;
+            try
+            {
+                ArrivalTiming.CalculateArrivalDelay(seconds, clients);
+                return true;
+            }
+            catch (ArgumentOutOfRangeException)
+            {
+                return false;
+            }
+        }
+
         private bool HaveUniqueIterationNames(IList<HttpIterationDto> iterations)
         {
             if (iterations == null) return true;

@@ -570,6 +570,51 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Plans_PersistRampDurationAndRejectConflictingArrivalDelay()
+    {
+        var service = new WorkspacePlanService(Options);
+        var plan = CreatePlan();
+        var round = plan.Rounds[0];
+        round.RunClientsSequentially = "false";
+        round.RampDuration = "1.4271294";
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var request = JsonSerializer.Deserialize<SaveWorkspacePlanRequest>(
+            JsonSerializer.Serialize(new SaveWorkspacePlanRequest { Plan = plan }, options), options)!;
+
+        var saved = await service.SaveAsync(null, request.Plan, CancellationToken.None);
+        var loaded = await new WorkspacePlanService(Options).GetAsync(saved.Id, CancellationToken.None);
+        Assert.Equal("1.4271294", loaded.Plan.Rounds[0].RampDuration);
+        Assert.Null(loaded.Plan.Rounds[0].ArrivalDelay);
+
+        loaded.Plan.Rounds[0].ArrivalDelay = "0";
+        var failure = await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(saved.Id, loaded.Plan, CancellationToken.None));
+        Assert.Contains(failure.Errors, error => error.PropertyName == "Rounds[0].RampDuration");
+        Assert.Null((await service.GetAsync(saved.Id, CancellationToken.None)).Plan.Rounds[0].ArrivalDelay);
+    }
+
+    [Fact]
+    public async Task Plans_PersistStageRampDurationAndRejectConflictingTiming()
+    {
+        var service = new WorkspacePlanService(Options);
+        var plan = CreatePlan();
+        plan.Rounds[0].RunClientsSequentially = "false";
+        plan.Rounds[0].Stages = [
+            new StageDto { NumberOfClients = "2", ArrivalDelay = "100" },
+            new StageDto { NumberOfClients = "3", RampDuration = "1.4271294", StartupDelay = "300" }
+        ];
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var request = JsonSerializer.Deserialize<SaveWorkspacePlanRequest>(
+            JsonSerializer.Serialize(new SaveWorkspacePlanRequest { Plan = plan }, options), options)!;
+        var saved = await service.SaveAsync(null, request.Plan, CancellationToken.None);
+        var restored = await new WorkspacePlanService(Options).GetAsync(saved.Id, CancellationToken.None);
+        Assert.Equal("1.4271294", restored.Plan.Rounds[0].Stages[1].RampDuration);
+        Assert.Null(restored.Plan.Rounds[0].Stages[1].ArrivalDelay);
+        restored.Plan.Rounds[0].Stages[1].ArrivalDelay = "0";
+        var failure = await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(saved.Id, restored.Plan, CancellationToken.None));
+        Assert.Contains(failure.Errors, error => error.PropertyName == "Rounds[0].Stages[1].RampDuration");
+    }
+
+    [Fact]
     public async Task Plans_SaveAndReloadPreserveAdvancedFieldsAcrossWorkspaceJson()
     {
         var service = new WorkspacePlanService(Options);
