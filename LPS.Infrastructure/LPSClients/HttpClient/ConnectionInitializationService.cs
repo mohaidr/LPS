@@ -198,7 +198,9 @@ namespace LPS.Infrastructure.LPSClients
             }
             catch (Exception ex)
             {
-                Console.Error.WriteLine(ex.ToString());
+                var cause = ex.GetBaseException();
+                var errorMessage = $"[ConnectionInit] OPTIONS to {host} failed ({cause.GetType().Name}): {cause.Message.ReplaceLineEndings(" ")}";
+                Console.Error.WriteLine(errorMessage);
 
                 await logger.LogAsync($"[ConnectionInit] to {host} failed: {ex.Message}", LPSLoggingLevel.Error, cancellationToken);
                 // OPTIONS failed - actual request will establish connection (with overhead)
