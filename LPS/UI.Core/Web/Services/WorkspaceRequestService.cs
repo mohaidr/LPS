@@ -1,9 +1,14 @@
 using System.Diagnostics;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using LPS.Domain.LPSSession;
 using LPS.Infrastructure.LPSClients;
+using LPS.Infrastructure.LPSClients.Certificates;
 using LPS.Infrastructure.LPSClients.HeaderServices;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.UI.Common.DTOs;
+using LPS.UI.Core.Build.Services;
 using LPS.UI.Core.Web.Models;
 
 namespace LPS.UI.Core.Web.Services;
@@ -22,14 +27,26 @@ public sealed class WorkspaceRequestService(HttpClient client, IWorkspaceSetting
             throw new ArgumentException("Choose a supported HTTP method.");
         if (request.HttpVersion is not ("1.1" or "2.0"))
             throw new ArgumentException("Choose HTTP 1.1 or 2.0.");
-        if (!string.IsNullOrWhiteSpace(request.ClientCertificatePath))
-            throw new ArgumentException("Test API does not support client certificate files.");
+        if (!string.IsNullOrWhiteSpace(request.ClientCertificatePath) && uri.Scheme != "https")
+            throw new ArgumentException("Client certificate authentication requires an HTTPS request URL.");
 
-        if (MessageService.SupportsContent(method) && request.Payload?.Type is not (null or Payload.PayloadType.Raw))
-            throw new ArgumentException("Test API supports raw request bodies only.");
         using var message = MessageService.CreateRequestMessage(request.URL, method, request.HttpVersion,
-            string.Equals(request.SupportH2C, "true", StringComparison.OrdinalIgnoreCase),
-            request.Payload == null ? null : request.Payload.Raw ?? "");
+            string.Equals(request.SupportH2C, "true", StringComparison.OrdinalIgnoreCase));
+        if (MessageService.SupportsContent(method) && request.Payload != null)
+        {
+            try
+            {
+                message.Content = PayloadContentFactory.Create(await PayloadLoader.LoadAsync(request.Payload, token));
+            }
+            catch (IOException exception)
+            {
+                throw new ArgumentException("The payload file could not be read. Choose the file again or check its local path.", exception);
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                throw new ArgumentException("The payload file could not be read. Check its access permissions.", exception);
+            }
+        }
         var httpSettings = (await settings.GetAsync(token)).Settings.HttpClient;
         var defaults = HttpClientConfiguration.GetDefaultInstance();
         try
@@ -44,12 +61,16 @@ public sealed class WorkspaceRequestService(HttpClient client, IWorkspaceSetting
             throw new ArgumentException(exception.Message, exception);
         }
 
+        using var certificate = LoadCertificate(request);
+        // Do not reuse TLS connections across requests with different client identities.
+        using var certificateClient = certificate == null ? null : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
+        var sender = certificateClient ?? client;
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         cancellation.CancelAfter(client.Timeout);
         var started = Stopwatch.GetTimestamp();
         try
         {
-            using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+            using var response = await sender.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
             await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
             var buffer = new byte[MaximumBodyBytes + 1];
             var received = 0;
@@ -80,4 +101,40 @@ public sealed class WorkspaceRequestService(HttpClient client, IWorkspaceSetting
             throw new TimeoutException("The API request timed out.");
         }
     }
+
+    private static X509Certificate2? LoadCertificate(HttpRequestDto request)
+    {
+        if (string.IsNullOrWhiteSpace(request.ClientCertificatePath)) return null;
+        X509Certificate2 certificate;
+        try
+        {
+            certificate = ClientCertificateLoader.Load(request.ClientCertificatePath, request.ClientCertificatePassword);
+        }
+        catch (CryptographicException exception)
+        {
+            throw new ArgumentException("The client certificate could not be opened. Check the file and its password.", exception);
+        }
+        catch (IOException exception)
+        {
+            throw new ArgumentException("The client certificate file could not be read. Choose the file again.", exception);
+        }
+        catch (UnauthorizedAccessException exception)
+        {
+            throw new ArgumentException("The client certificate file could not be read. Check its access permissions.", exception);
+        }
+        if (!certificate.HasPrivateKey)
+        {
+            certificate.Dispose();
+            throw new ArgumentException("The client certificate has no private key. Choose a PFX or P12 containing its private key.");
+        }
+        return certificate;
+    }
+
+    internal static SocketsHttpHandler CreateCertificateHandler(X509Certificate2 certificate) => new()
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.All,
+        SslOptions = new() { ClientCertificates = new X509CertificateCollection { certificate } }
+    };
 }

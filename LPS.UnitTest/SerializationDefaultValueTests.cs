@@ -1,12 +1,45 @@
 using System.Collections.Generic;
+using System.Linq;
 using LPS.Infrastructure.Common;
 using LPS.UI.Common.DTOs;
+using LPS.UI.Core.Web.Services;
+using System.Threading;
+using System.Text.Json;
 using Xunit;
+using System.ComponentModel;
+using YamlDotNet.Serialization;
 
 namespace LPS.UnitTest
 {
     public class SerializationDefaultValueTests
     {
+        public sealed class PropertyPolicyDto
+        {
+            [DefaultValue("false")]
+            [YamlMember(Alias = "WIRE_VALUE", ApplyNamingConventions = false, DefaultValuesHandling = DefaultValuesHandling.Preserve)]
+            public string Preserved { get; set; } = "false";
+
+            [DefaultValue("false")]
+            [YamlIgnore]
+            public string Ignored { get; set; } = "false";
+        }
+
+        [Theory]
+        [InlineData("false")]
+        [InlineData("")]
+        [InlineData(null)]
+        public void WorkspaceDefaults_UseActualPerPropertyYamlRulesAndRestoreTheSource(string? value)
+        {
+            var dto = new PropertyPolicyDto { Preserved = value!, Ignored = value! };
+            var preserved = SerializationHelper.GetOmittedYamlPropertyValues(typeof(PropertyPolicyDto).GetProperty(nameof(PropertyPolicyDto.Preserved))!, dto);
+            var ignored = SerializationHelper.GetOmittedYamlPropertyValues(typeof(PropertyPolicyDto).GetProperty(nameof(PropertyPolicyDto.Ignored))!, dto);
+            Assert.DoesNotContain(value, preserved);
+            Assert.Contains(value, ignored);
+            Assert.Contains("WIRE_VALUE:", SerializationHelper.SerializeToYaml(dto));
+            Assert.Equal(value, dto.Preserved);
+            Assert.Equal(value, dto.Ignored);
+        }
+
         private static PlanDto BuildPlan(string? httpVersion = null, string? supportH2C = null, string? runClientsSequentially = null)
         {
             var request = new HttpRequestDto
@@ -55,6 +88,84 @@ namespace LPS.UnitTest
 
             Assert.Contains("1.1", yaml);
             Assert.Contains("supportH2C", yaml);
+        }
+
+        [Theory]
+        [InlineData("false")]
+        [InlineData("true")]
+        [InlineData("$UseH2C")]
+        [InlineData("")]
+        [InlineData(null)]
+        public void WorkspaceDefaults_AgreeWithYamlExportWithoutChangingTheRequest(string? value)
+        {
+            var plan = BuildPlan();
+            var request = plan.Rounds[0].Iterations[0].HttpRequest;
+            request.SupportH2C = value!;
+            var defaults = new WorkspacePlanDefaultsService().Get(CancellationToken.None);
+            var properties = defaults.Types[defaults.Roots["request"]];
+            var omitted = properties["supportH2C"].OmittedValues.Contains(value);
+            var yaml = SerializationHelper.SerializeToYaml(plan);
+            Assert.Equal(!omitted, yaml.Contains("supportH2C:"));
+            Assert.Equal(value, request.SupportH2C);
+            Assert.Equal("2.0", properties["httpVersion"].DefaultValue);
+            Assert.DoesNotContain("version:", yaml);
+        }
+
+        [Fact]
+        public void WorkspaceDefaults_DescribeNestedWorkspaceJsonFieldsNotExportAliasesOrConstructorDefaults()
+        {
+            var defaults = new WorkspacePlanDefaultsService().Get(CancellationToken.None);
+            var root = defaults.Types[defaults.Roots["plan"]];
+            var round = defaults.Types[root["rounds"].ItemType!];
+            var iteration = defaults.Types[round["iterations"].ItemType!];
+            var request = defaults.Types[iteration["httpRequest"].ObjectType!];
+            Assert.Contains("httpVersion", request.Keys);
+            Assert.DoesNotContain("version", request.Keys);
+            var capture = defaults.Types[request["capture"].ObjectType!];
+            Assert.Null(capture["makeGlobal"].DefaultValue);
+            var json = JsonSerializer.Serialize(defaults, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            Assert.Contains("\"defaultValue\":\"false\"", json);
+            Assert.Contains("\"omitDefaultValues\":true", json);
+        }
+
+        [Theory]
+        [InlineData("2.0")]
+        [InlineData("1.1")]
+        [InlineData("$Version")]
+        [InlineData("")]
+        [InlineData(null)]
+        public void WorkspaceDefaults_AgreeWithYamlVersionAlias(string? version)
+        {
+            var request = new HttpRequestDto { HttpVersion = version! };
+            var defaults = new WorkspacePlanDefaultsService().Get(CancellationToken.None);
+            var property = defaults.Types[defaults.Roots["request"]]["httpVersion"];
+            Assert.Equal(!property.OmittedValues.Contains(version), SerializationHelper.SerializeToYaml(request).Contains("version:"));
+            Assert.Equal(version, request.HttpVersion);
+        }
+
+        [Theory]
+        [InlineData("false")]
+        [InlineData("true")]
+        [InlineData("")]
+        [InlineData(null)]
+        public void WorkspaceDefaults_DoNotConfuseConstructorValuesWithDeclaredDefaults(string? value)
+        {
+            var capture = new CaptureHandlerDto { MakeGlobal = value! };
+            var defaults = new WorkspacePlanDefaultsService().Get(CancellationToken.None);
+            var property = defaults.Types[defaults.Roots["capture"]]["makeGlobal"];
+            Assert.Equal(!property.OmittedValues.Contains(value), SerializationHelper.SerializeToYaml(capture).Contains("makeGlobal:"));
+            Assert.Equal(value, capture.MakeGlobal);
+        }
+
+        [Fact]
+        public void WorkspaceDefaults_FollowCleanupOfNullableEnumZero()
+        {
+            var payload = new PayloadDto { Type = (LPS.Domain.LPSSession.Payload.PayloadType)0 };
+            var defaults = new WorkspacePlanDefaultsService().Get(CancellationToken.None);
+            var property = defaults.Types[defaults.Roots["payload"]]["type"];
+            Assert.Contains(payload.Type, property.OmittedValues);
+            Assert.DoesNotContain("type:", SerializationHelper.SerializeToYaml(payload));
+            Assert.Equal(0, (int)payload.Type);
         }
 
         [Fact]

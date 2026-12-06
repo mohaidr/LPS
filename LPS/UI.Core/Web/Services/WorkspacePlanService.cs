@@ -56,17 +56,7 @@ public sealed class WorkspacePlanService : IWorkspacePlanService
 
         var saved = new WorkspacePlan(id ?? Guid.NewGuid(), DateTimeOffset.UtcNow, plan);
         var path = Path.Combine(_directory, $"{saved.Id}.json");
-        var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temporaryPath, JsonSerializer.Serialize(saved, JsonOptions), token);
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath))
-                File.Delete(temporaryPath);
-        }
+        await WorkspaceJsonFile.WriteAsync(path, saved, JsonOptions, token);
         return saved;
     }
 

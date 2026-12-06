@@ -21,14 +21,12 @@ namespace LPS.Infrastructure.LPSClients.MessageServices
                                 ILogger logger,
                                 IRuntimeOperationIdProvider runtimeOperationIdProvider,
                                 ICacheService<long> memoryCacheService,
-                                ICacheService<object> dynamicTypeMemoryCacheService,
                                 IPlaceholderResolverService placeHolderResolver) : IMessageService
     {
         readonly ILogger _logger = logger;
         readonly IRuntimeOperationIdProvider _runtimeOperationIdProvider = runtimeOperationIdProvider;
         readonly IHttpHeadersService _headersService = headersService;
         readonly ICacheService<long> _memoryCacheService = memoryCacheService;
-        readonly ICacheService<object> _dynamicTypeCacheService = dynamicTypeMemoryCacheService;
         readonly IPlaceholderResolverService _placeHolderResolver = placeHolderResolver;
 
         public async Task<(HttpRequestMessage HttpRequestMessage, long MessageSize)> BuildAsync(HttpRequest httpRequest, string sessionId, CancellationToken token = default)
@@ -45,90 +43,18 @@ namespace LPS.Infrastructure.LPSClients.MessageServices
 
             if (supportsContent && httpRequest.Payload != null && httpRequest.Payload.Type != Payload.PayloadType.Raw)
             {
-                switch (httpRequest.Payload.Type)
+                var payload = httpRequest.Payload;
+                if (payload.Type == Payload.PayloadType.Multipart)
                 {
-                    case Payload.PayloadType.Multipart:
-                        var multipartContent = new MultipartFormDataContent();
-                        // Add fields
-                        foreach (var field in httpRequest.Payload.Multipart.Fields)
-                        {
-                            var name = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(field.Name, sessionId, token);
-                            var value = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(field.Value, sessionId, token) ?? string.Empty;
-
-                            var resolvedCt = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(field.ContentType, sessionId, token);
-                            var contentType = string.IsNullOrWhiteSpace(resolvedCt) ? "text/plain" : resolvedCt;
-
-                            var content = new StringContent(value, Encoding.UTF8); // adds text/plain; charset=utf-8
-                            if (MediaTypeHeaderValue.TryParse(contentType, out var mt))
-                            {
-                                // ensure charset for text/*
-                                // adding mt.CharSet is not recommended with application/json for example
-                                if (mt.MediaType?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true && string.IsNullOrEmpty(mt.CharSet))
-                                    mt.CharSet = "utf-8";
-                                content.Headers.ContentType = mt;
-                            }
-
-                            multipartContent.Add(content, name);
-                        }
-
-                        foreach (var file in httpRequest.Payload.Multipart.Files)
-                        {
-                            HttpContent fileContent;
-
-                            if (file.Content is byte[] binaryContent)
-                            {
-                                // Use ByteArrayContent without copying the array
-                                fileContent = new ByteArrayContent(binaryContent);
-                                if (MediaTypeHeaderValue.TryParse(file.ContentType, out var mt))
-                                {
-                                    fileContent.Headers.ContentType = mt;
-                                }
-                                else
-                                {
-                                    fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                                }
-                            }
-                            else if (file.Content is string textContent)
-                            {
-                                string multipartFileCacheKey = $"{CachePrefixes.Multipartfile}{file.Name}";
-                                fileContent = (await _dynamicTypeCacheService.GetItemAsync(multipartFileCacheKey)) as HttpContent;
-                                if (fileContent is null)
-                                {
-                                    fileContent = new StringContent(textContent, Encoding.UTF8); // adds text/plain; charset=utf-8
-                                    if (MediaTypeHeaderValue.TryParse(file.ContentType, out var mt))
-                                    {
-                                        // ensure charset for text/*
-                                        // adding mt.CharSet is not recommended with application/json for example
-                                        if (mt.MediaType?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true && string.IsNullOrEmpty(mt.CharSet))
-                                            mt.CharSet = "utf-8";
-                                        fileContent.Headers.ContentType = mt;
-                                    }
-                                }
-                                await _dynamicTypeCacheService.SetItemAsync(multipartFileCacheKey, fileContent, TimeSpan.FromMinutes(5));
-                            }
-                            else
-                            {
-                                throw new InvalidOperationException($"Unsupported file content type for file: {file.Name}");
-                            }
-
-                            fileContent.Headers.ContentType = new MediaTypeHeaderValue(file.ContentType);
-                            multipartContent.Add(fileContent, file.Name, file.Name);
-                        }
-
-                        httpRequestMessage.Content = multipartContent;
-                        break;
-
-                    case Payload.PayloadType.Binary:
-                        var binaryData = httpRequest.Payload.BinaryValue;
-                        httpRequestMessage.Content = new ByteArrayContent(binaryData)
-                        {
-                            Headers = { ContentType = new MediaTypeHeaderValue("application/octet-stream") }
-                        };
-                        break;
-
-                    default:
-                        throw new NotSupportedException($"Unsupported payload type: {httpRequest.Payload.Type}");
+                    var fields = new List<TextField>();
+                    foreach (var field in payload.Multipart.Fields)
+                        fields.Add(new TextField(
+                            await _placeHolderResolver.ResolvePlaceholdersAsync<string>(field.Name, sessionId, token),
+                            await _placeHolderResolver.ResolvePlaceholdersAsync<string>(field.Value, sessionId, token),
+                            await _placeHolderResolver.ResolvePlaceholdersAsync<string>(field.ContentType, sessionId, token)));
+                    payload = Payload.CreateMultipart(fields, payload.Multipart.Files);
                 }
+                httpRequestMessage.Content = PayloadContentFactory.Create(payload);
             }
 
             var requestedVersion = GetHttpVersion(resolvedHttpVersion);
@@ -172,7 +98,7 @@ namespace LPS.Infrastructure.LPSClients.MessageServices
                 VersionPolicy = supportH2C ? HttpVersionPolicy.RequestVersionExact : HttpVersionPolicy.RequestVersionOrLower
             };
             if (SupportsContent(method) && rawPayload != null)
-                message.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(rawPayload));
+                message.Content = PayloadContentFactory.Create(Payload.CreateRaw(rawPayload));
             return message;
         }
 

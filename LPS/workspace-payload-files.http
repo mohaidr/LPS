@@ -1,0 +1,50 @@
+@host = http://127.0.0.1:8010
+
+### Import a file (replace the path with an existing local file).
+POST {{host}}/api/workspace/payload-files/import
+X-LPS-Workspace: 1
+Content-Type: multipart/form-data; boundary=lps-upload
+
+--lps-upload
+Content-Disposition: form-data; name="file"; filename="payload.bin"
+Content-Type: application/octet-stream
+
+< ./payload.bin
+--lps-upload--
+
+### Missing file produces 400.
+POST {{host}}/api/workspace/payload-files/import
+X-LPS-Workspace: 1
+Content-Type: multipart/form-data; boundary=lps-upload
+
+--lps-upload--
+
+### Send a binary payload using the imported path.
+POST {{host}}/api/workspace/requests/send
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "url": "http://localhost:8080/upload",
+  "httpMethod": "POST",
+  "httpVersion": "1.1",
+  "payload": { "type": 2, "file": "C:\\replace\\payload.bin" }
+}
+
+### Send multipart text and a file.
+POST {{host}}/api/workspace/requests/send
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "url": "http://localhost:8080/upload",
+  "httpMethod": "POST",
+  "httpVersion": "1.1",
+  "payload": {
+    "type": 1,
+    "multipart": {
+      "fields": [{ "name": "description", "value": "example", "contentType": "text/plain" }],
+      "files": [{ "name": "attachment", "path": "C:\\replace\\payload.bin", "contentType": "application/octet-stream" }]
+    }
+  }
+}

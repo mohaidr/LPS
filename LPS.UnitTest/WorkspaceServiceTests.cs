@@ -20,10 +20,14 @@ using System.Net;
 using System.Text;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using LPS.Domain.LPSSession;
 using Microsoft.Extensions.Configuration;
 using LPS.Domain.Common.Interfaces;
 using LPS.Infrastructure.LPSClients;
+using LPS.Infrastructure.LPSClients.Certificates;
 using LPS.Infrastructure.LPSClients.HeaderServices;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.Infrastructure.Caching;
@@ -38,12 +42,295 @@ public class WorkspaceServiceTests : IDisposable
 
     private WorkspaceOptions Options => new(_directory, Path.Combine(_directory, "missing-runner.dll"));
 
+    [Fact]
+    public async Task JsonFiles_CancelledWriteKeepsTheOriginalAndRemovesTemporaryFiles()
+    {
+        Directory.CreateDirectory(_directory);
+        var path = Path.Combine(_directory, "saved.json");
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        await WorkspaceJsonFile.WriteAsync(path, new { Name = "original" }, options, CancellationToken.None);
+        var original = await File.ReadAllTextAsync(path);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            WorkspaceJsonFile.WriteAsync(path, new { Name = "replacement" }, options, cancellation.Token));
+        Assert.Equal(original, await File.ReadAllTextAsync(path));
+        Assert.Single(Directory.GetFiles(_directory));
+    }
+
+    [Fact]
+    public async Task JsonFiles_SerializationFailureKeepsTheOriginalAndRemovesTemporaryFiles()
+    {
+        Directory.CreateDirectory(_directory);
+        var path = Path.Combine(_directory, "saved.json");
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        await WorkspaceJsonFile.WriteAsync(path, new { Name = "original" }, options, CancellationToken.None);
+        var original = await File.ReadAllTextAsync(path);
+        var cycle = new List<object>();
+        cycle.Add(cycle);
+        await Assert.ThrowsAsync<JsonException>(() => WorkspaceJsonFile.WriteAsync(path, cycle, options, CancellationToken.None));
+        Assert.Equal(original, await File.ReadAllTextAsync(path));
+        Assert.Single(Directory.GetFiles(_directory));
+    }
+
     private static WorkspaceRequestService CreateRequestService(HttpClient client)
     {
         var settings = new Mock<IWorkspaceSettingsService>();
         settings.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings(), false));
         return new WorkspaceRequestService(client, settings.Object);
+    }
+
+    private static async Task<HttpRequestMessage> BuildEngineMessage(HttpRequestDto request, IPlaceholderResolverService resolver)
+    {
+        var mapper = new global::AutoMapper.MapperConfiguration(configuration => configuration.AddProfile(
+            new global::LPS.AutoMapper.DtoToCommandProfile(resolver, "session")), NullLoggerFactory.Instance).CreateMapper();
+        var logger = Mock.Of<LPS.Domain.Common.Interfaces.ILogger>();
+        var operationId = Mock.Of<IRuntimeOperationIdProvider>();
+        var entity = new DomainHttpRequest(mapper.Map<DomainHttpRequest.SetupCommand>(request), logger, operationId);
+        Assert.True(entity.IsValid);
+        var headers = new HttpHeadersService(HttpClientConfiguration.GetDefaultInstance(), resolver);
+        var messages = new MessageService(headers, logger, operationId, Mock.Of<ICacheService<long>>(), resolver);
+        return (await messages.BuildAsync(entity, "session")).HttpRequestMessage;
+    }
+
+    [Fact]
+    public async Task PayloadFiles_ImportPreservesBytesAndCancelledImportsLeaveNoTemporaryFile()
+    {
+        var service = new WorkspacePayloadFileService(Options);
+        byte[] bytes = [0, 255, 128, 13, 10];
+        using var stream = new MemoryStream(bytes);
+        var first = await service.ImportAsync(stream, "..\\..\\payload.bin", CancellationToken.None);
+        Assert.Equal("payload.bin", first.FileName);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(first.Path));
+        Assert.Equal(bytes.Length, first.Size);
+        Assert.Equal(Path.Combine(_directory, "payloads"), Path.GetDirectoryName(first.Path));
+        stream.Position = 0;
+        var second = await service.ImportAsync(stream, "payload.bin", CancellationToken.None);
+        Assert.NotEqual(first.Path, second.Path);
+        stream.Position = 0;
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ImportAsync(stream, "cancel.bin", cancellation.Token));
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(_directory, "payloads")).Length);
+    }
+
+    [Fact]
+    public async Task PayloadFiles_StreamingLimitAcceptsExactly100MiBAndRejectsOneMoreByte()
+    {
+        var service = new WorkspacePayloadFileService(Options);
+        using var stream = new MemoryStream(new byte[checked((int)WorkspacePayloadFileLimits.MaximumBytes + 1)]);
+        stream.SetLength(WorkspacePayloadFileLimits.MaximumBytes);
+        var accepted = await service.ImportAsync(stream, "large.bin", CancellationToken.None);
+        Assert.Equal(WorkspacePayloadFileLimits.MaximumBytes, new FileInfo(accepted.Path).Length);
+        stream.SetLength(WorkspacePayloadFileLimits.MaximumBytes + 1);
+        stream.Position = 0;
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => service.ImportAsync(stream, "too-large.bin", CancellationToken.None));
+        Assert.Contains("100 MiB", error.Message);
+        Assert.Single(Directory.GetFiles(Path.Combine(_directory, "payloads")));
+    }
+
+    [Fact]
+    public async Task PayloadFiles_ControllerRejectsOversizedUploadsBeforeReading()
+    {
+        var files = new Mock<IWorkspacePayloadFileService>(MockBehavior.Strict);
+        var file = new Mock<IFormFile>();
+        file.SetupGet(value => value.Length).Returns(WorkspacePayloadFileLimits.MaximumBytes + 1);
+        var controller = new WorkspacePayloadFilesController(files.Object);
+        var response = await controller.Import(new() { File = file.Object }, CancellationToken.None);
+        Assert.Equal(413, Assert.IsType<ObjectResult>(response.Result).StatusCode);
+        file.Verify(value => value.OpenReadStream(), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Request_FilePayloadsMatchEngineAndRemainReusable(bool multipart, bool inferType)
+    {
+        Directory.CreateDirectory(_directory);
+        var binaryPath = Path.Combine(_directory, "payload.bin");
+        var textPath = Path.Combine(_directory, "text.txt");
+        byte[] bytes = [0, 255, 128, 13, 10];
+        await File.WriteAllBytesAsync(binaryPath, bytes);
+        await File.WriteAllTextAsync(textPath, "caf\u00e9");
+        var payload = multipart ? new PayloadDto
+        {
+            Multipart = new()
+            {
+                Fields = [new("message", "caf\u00e9", "text/plain")],
+                Files = [new("upload", binaryPath, "application/octet-stream"), new("text", textPath, "text/plain")]
+            }
+        } : new PayloadDto { File = binaryPath };
+        if (!inferType) payload.Type = multipart ? Payload.PayloadType.Multipart : Payload.PayloadType.Binary;
+        var request = new HttpRequestDto { URL = "http://example.test/upload", HttpMethod = "POST", HttpVersion = "1.1", Payload = payload };
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string value, string session, CancellationToken token) => value);
+        using var engineMessage = await BuildEngineMessage(request, resolver.Object);
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (message, token) =>
+            {
+                if (multipart)
+                {
+                    var expected = Assert.IsType<MultipartFormDataContent>(engineMessage.Content).ToArray();
+                    var actual = Assert.IsType<MultipartFormDataContent>(message.Content).ToArray();
+                    Assert.Equal(expected.Length, actual.Length);
+                    for (var index = 0; index < actual.Length; index++)
+                    {
+                        Assert.Equal(await expected[index].ReadAsByteArrayAsync(token), await actual[index].ReadAsByteArrayAsync(token));
+                        Assert.Equal(expected[index].Headers.ToString(), actual[index].Headers.ToString());
+                    }
+                    Assert.Contains(message.Content!.Headers.ContentType!.Parameters, parameter => parameter.Name == "boundary");
+                    Assert.Equal(bytes, await actual[1].ReadAsByteArrayAsync(token));
+                }
+                else
+                {
+                    Assert.Equal(bytes, await message.Content!.ReadAsByteArrayAsync(token));
+                    Assert.Equal(engineMessage.Content!.Headers.ToString(), message.Content.Headers.ToString());
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object);
+        var service = CreateRequestService(client);
+        await service.SendAsync(request, CancellationToken.None);
+        await service.SendAsync(request, CancellationToken.None);
+        if (inferType) Assert.Null(payload.Type);
+    }
+
+    [Fact]
+    public async Task Request_MissingPayloadFilesFailBeforeSendingAndGetDoesNotReadThem()
+    {
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(new HttpResponseMessage(HttpStatusCode.OK));
+        using var client = new HttpClient(handler.Object);
+        var service = CreateRequestService(client);
+        var request = new HttpRequestDto { URL = "http://example.test", HttpMethod = "POST", HttpVersion = "1.1", Payload = new() { File = Path.Combine(_directory, "missing.bin") } };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
+        Assert.Contains("does not exist", error.Message);
+        request.HttpMethod = "GET";
+        await service.SendAsync(request, CancellationToken.None);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    private static X509Certificate2 CreateCertificate(bool client)
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            new OidCollection { new(client ? "1.3.6.1.5.5.7.3.2" : "1.3.6.1.5.5.7.3.1") }, false));
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        return new X509Certificate2(certificate.Export(X509ContentType.Pfx), (string?)null, X509KeyStorageFlags.Exportable);
+    }
+
+    [Fact]
+    public async Task Certificate_UploadPersistsYamlCompatibleFieldsWithoutChangingTheFile()
+    {
+        using var certificate = CreateCertificate(client: true);
+        var bytes = certificate.Export(X509ContentType.Pfx, "test-password");
+        using var stream = new MemoryStream(bytes);
+        var result = await new WorkspaceCertificateService(Options).ImportAsync(stream, @"C:\fakepath\client.PFX", "test-password", CancellationToken.None);
+        Assert.Equal(Path.Combine(_directory, "certificates"), Path.GetDirectoryName(result.ClientCertificatePath));
+        Assert.EndsWith("-client.pfx", Path.GetFileName(result.ClientCertificatePath));
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(result.ClientCertificatePath));
+        using var loaded = ClientCertificateLoader.Load(result.ClientCertificatePath, "test-password");
+        Assert.True(loaded.HasPrivateKey);
+        Assert.Equal(certificate.Thumbprint, loaded.Thumbprint);
+        Assert.Single(Directory.GetFiles(Path.Combine(_directory, "certificates")));
+        var plan = new PlanDto { Name = "Certificate", Rounds = new List<RoundDto> { new() {
+            Name = "Main", Iterations = new() { new() { Name = "Request", HttpRequest = new() {
+                URL = "https://example.test", HttpMethod = "GET", ClientCertificatePath = result.ClientCertificatePath, ClientCertificatePassword = "test-password"
+            } } }
+        } } };
+        var saved = await new WorkspacePlanService(Options).SaveAsync(null, plan, CancellationToken.None);
+        var reopened = await new WorkspacePlanService(Options).GetAsync(saved.Id, CancellationToken.None);
+        Assert.Equal(result.ClientCertificatePath, reopened.Plan.Rounds[0].Iterations[0].HttpRequest.ClientCertificatePath);
+        Assert.Equal("test-password", reopened.Plan.Rounds[0].Iterations[0].HttpRequest.ClientCertificatePassword);
+    }
+
+    [Fact]
+    public async Task Certificate_InvalidPasswordsOrMissingPrivateKeysLeaveNoStoredFiles()
+    {
+        using var certificate = CreateCertificate(client: true);
+        var service = new WorkspaceCertificateService(Options);
+        using var protectedFile = new MemoryStream(certificate.Export(X509ContentType.Pfx, "test-password"));
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => service.ImportAsync(protectedFile, "client.p12", "wrong", CancellationToken.None));
+        Assert.Contains("password", error.Message);
+        using var publicOnly = new X509Certificate2(certificate.Export(X509ContentType.Cert));
+        using var publicFile = new MemoryStream(publicOnly.Export(X509ContentType.Pfx));
+        error = await Assert.ThrowsAsync<ArgumentException>(() => service.ImportAsync(publicFile, "client.pfx", null, CancellationToken.None));
+        Assert.Contains("private key", error.Message);
+        Assert.Empty(Directory.GetFiles(Path.Combine(_directory, "certificates")));
+    }
+
+    [Theory]
+    [InlineData("client.txt", 10)]
+    [InlineData("client.pfx", 0)]
+    [InlineData("client.pfx", 1024 * 1024 + 1)]
+    public async Task Certificate_RejectsInvalidFormatsAndSizes(string fileName, int length)
+    {
+        using var stream = new MemoryStream(new byte[length]);
+        await Assert.ThrowsAsync<ArgumentException>(() => new WorkspaceCertificateService(Options).ImportAsync(stream, fileName, null, CancellationToken.None));
+        Assert.False(Directory.Exists(Path.Combine(_directory, "certificates")));
+    }
+
+    [Fact]
+    public async Task Request_CertificateHandlerPresentsTheSelectedIdentityDuringTls()
+    {
+        using var certificate = CreateCertificate(client: true);
+        using var serverCertificate = CreateCertificate(client: false);
+        using var handler = WorkspaceRequestService.CreateCertificateHandler(certificate);
+        Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
+        // Only this loopback test trusts its generated, self-signed server certificate.
+        handler.SslOptions.RemoteCertificateValidationCallback = (_, remote, _, _) => remote?.GetCertHashString() == serverCertificate.Thumbprint;
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var server = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync(cancellation.Token);
+            await using var tls = new SslStream(socket.GetStream());
+            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificate = serverCertificate,
+                ClientCertificateRequired = true,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                RemoteCertificateValidationCallback = (_, remote, _, _) => remote?.GetCertHashString() == certificate.Thumbprint
+            }, cancellation.Token);
+            Assert.Equal(certificate.Thumbprint, tls.RemoteCertificate?.GetCertHashString());
+            using var reader = new StreamReader(tls, leaveOpen: true);
+            while (!string.IsNullOrEmpty(await reader.ReadLineAsync(cancellation.Token))) { }
+            await tls.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"), cancellation.Token);
+        });
+        using var client = new HttpClient(handler);
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        try
+        {
+            Assert.Equal("OK", await client.GetStringAsync($"https://127.0.0.1:{port}/", cancellation.Token));
+        }
+        finally
+        {
+            await server;
+        }
+    }
+
+    [Fact]
+    public async Task Request_CertificateErrorsAreActionableAndHttpIsRejectedWithoutSending()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = CreateRequestService(client);
+        var request = new HttpRequestDto { URL = "http://example.test", HttpMethod = "GET", ClientCertificatePath = Path.Combine(_directory, "missing.pfx") };
+        var error = await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
+        Assert.Contains("HTTPS", error.Message);
+        request.URL = "https://example.test";
+        error = await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
+        Assert.Contains("certificate", error.Message);
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     [Theory]
@@ -75,15 +362,7 @@ public class WorkspaceServiceTests : IDisposable
             HttpHeaders = new() { ["X-Draft"] = "$header", ["Referrer"] = "https://example.test/source" }
         };
         if (contentHeader) request.HttpHeaders["Content-Type"] = "application/json";
-        var mapper = new global::AutoMapper.MapperConfiguration(configuration => configuration.AddProfile(
-            new global::LPS.AutoMapper.DtoToCommandProfile(resolver.Object, "session")), NullLoggerFactory.Instance).CreateMapper();
-        var logger = Mock.Of<LPS.Domain.Common.Interfaces.ILogger>();
-        var operationId = Mock.Of<IRuntimeOperationIdProvider>();
-        var entity = new DomainHttpRequest(mapper.Map<DomainHttpRequest.SetupCommand>(request), logger, operationId);
-        Assert.True(entity.IsValid);
-        var headers = new HttpHeadersService(HttpClientConfiguration.GetDefaultInstance(), resolver.Object);
-        var messages = new MessageService(headers, logger, operationId, Mock.Of<ICacheService<long>>(), Mock.Of<ICacheService<object>>(), resolver.Object);
-        using var engineMessage = (await messages.BuildAsync(entity, "session")).HttpRequestMessage;
+        using var engineMessage = await BuildEngineMessage(request, resolver.Object);
         request.URL = $"{baseUrl}/resource";
         request.Payload.Raw = raw;
         request.HttpHeaders["X-Draft"] = "draft";
@@ -533,6 +812,68 @@ public class WorkspaceServiceTests : IDisposable
 
         Assert.Equal(expectedStatus, context.Response.StatusCode);
         Assert.Equal(expectedStatus == 200, reachedEndpoint);
+    }
+
+    [Fact]
+    public async Task Collections_PersistMoveRenameAndRemoveWithoutChangingTests()
+    {
+        var plans = new WorkspacePlanService(Options);
+        var test = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
+        var original = await File.ReadAllTextAsync(Path.Combine(_directory, "plans", $"{test.Id}.json"));
+        using var service = new WorkspaceCollectionService(Options, plans);
+        var first = await service.SaveAsync(null, " Payments ", CancellationToken.None);
+        var second = await service.SaveAsync(null, "Accounts", CancellationToken.None);
+        await service.MovePlanAsync(test.Id, first.Id, CancellationToken.None);
+        await service.MovePlanAsync(test.Id, second.Id, CancellationToken.None);
+        Assert.Empty((await service.GetAsync(first.Id, CancellationToken.None)).PlanIds);
+        Assert.Equal(new[] { test.Id }, (await service.GetAsync(second.Id, CancellationToken.None)).PlanIds);
+        await service.SaveAsync(second.Id, "Renamed", CancellationToken.None);
+        using var restored = new WorkspaceCollectionService(Options, plans);
+        var collection = await restored.GetAsync(second.Id, CancellationToken.None);
+        Assert.Equal("Renamed", collection.Name);
+        Assert.Equal(new[] { test.Id }, collection.PlanIds);
+        await service.MovePlanAsync(test.Id, null, CancellationToken.None);
+        Assert.All(await service.ListAsync(CancellationToken.None), item => Assert.Empty(item.PlanIds));
+        await service.MovePlanAsync(test.Id, second.Id, CancellationToken.None);
+        await service.DeleteAsync(second.Id, CancellationToken.None);
+        Assert.Single(await service.ListAsync(CancellationToken.None));
+        Assert.Equal("Payments", (await service.GetAsync(first.Id, CancellationToken.None)).Name);
+        Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(_directory, "plans", $"{test.Id}.json")));
+        Assert.Empty(Directory.EnumerateFiles(_directory, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task Collections_RejectInvalidNamesAndMissingDestinationsWithoutLosingMembership()
+    {
+        var plans = new WorkspacePlanService(Options);
+        var test = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
+        using var service = new WorkspaceCollectionService(Options, plans);
+        var collection = await service.SaveAsync(null, "Payments", CancellationToken.None);
+        await service.MovePlanAsync(test.Id, collection.Id, CancellationToken.None);
+        await Assert.ThrowsAsync<ArgumentException>(() => service.SaveAsync(null, "  ", CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.SaveAsync(null, new string('x', 61), CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.SaveAsync(null, " payments ", CancellationToken.None));
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => service.MovePlanAsync(test.Id, Guid.NewGuid(), CancellationToken.None));
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => service.MovePlanAsync(Guid.NewGuid(), collection.Id, CancellationToken.None));
+        Assert.Equal(new[] { test.Id }, (await service.GetAsync(collection.Id, CancellationToken.None)).PlanIds);
+        Assert.Single(await service.ListAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Collections_ConcurrentMovesRetainEveryTestAndOneMembershipPerTest()
+    {
+        var plans = new WorkspacePlanService(Options);
+        var tests = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => plans.SaveAsync(null, CreatePlan(), CancellationToken.None)));
+        using var service = new WorkspaceCollectionService(Options, plans);
+        var first = await service.SaveAsync(null, "First", CancellationToken.None);
+        var second = await service.SaveAsync(null, "Second", CancellationToken.None);
+        await Task.WhenAll(tests.SelectMany(test => new[] {
+            service.MovePlanAsync(test.Id, first.Id, CancellationToken.None),
+            service.MovePlanAsync(test.Id, second.Id, CancellationToken.None)
+        }));
+        var memberships = (await service.ListAsync(CancellationToken.None)).SelectMany(item => item.PlanIds).ToArray();
+        Assert.Equal(tests.Length, memberships.Length);
+        Assert.Equal(tests.Select(item => item.Id).Order(), memberships.Order());
     }
 
     [Fact]

@@ -37,7 +37,11 @@ internal static class WebUiHost
         builder.Services.AddSingleton(GetOptions(builder.Configuration));
         builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(90));
         builder.Services.AddSingleton<IWorkspacePlanService, WorkspacePlanService>();
+        builder.Services.AddSingleton<IWorkspacePlanDefaultsService, WorkspacePlanDefaultsService>();
+        builder.Services.AddSingleton<IWorkspaceCollectionService, WorkspaceCollectionService>();
         builder.Services.AddSingleton<IHarImportService, HarImportService>();
+        builder.Services.AddSingleton<IWorkspaceCertificateService, WorkspaceCertificateService>();
+        builder.Services.AddSingleton<IWorkspacePayloadFileService, WorkspacePayloadFileService>();
         // Recorded sessions can be large HAR files; raise the multipart limit above Kestrel/MVC's
         // conservative defaults (the import endpoint itself carries a matching [RequestSizeLimit]).
         builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = 200_000_000);

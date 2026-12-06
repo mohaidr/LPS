@@ -8,6 +8,7 @@ using LPS.Domain.Domain.Common.Extensions;
 using LPS.Infrastructure.Caching;
 using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.LPSClients.CachService;
+using LPS.Infrastructure.LPSClients.Certificates;
 using LPS.Infrastructure.LPSClients.EmbeddedResourcesServices;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.Infrastructure.LPSClients.ResponseService;
@@ -194,7 +195,7 @@ namespace LPS.Infrastructure.LPSClients
                         #region Set Client Certificate
                         if (!string.IsNullOrEmpty(httpRequestEntity.ClientCertificatePath))
                         {
-                            var clientCert = LoadClientCertificate(httpRequestEntity.ClientCertificatePath, httpRequestEntity.ClientCertificatePassword);
+                            var clientCert = ClientCertificateLoader.Load(httpRequestEntity.ClientCertificatePath, httpRequestEntity.ClientCertificatePassword);
                             httpRequestMessage.Options.Set(new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), clientCert);
                         }
                         #endregion
@@ -502,28 +503,5 @@ namespace LPS.Infrastructure.LPSClients
             }
         }
 
-        /// <summary>
-        /// Loads a client certificate from the specified file path.
-        /// Supports PFX/P12 files (with optional password) and PEM/CER/CRT files.
-        /// </summary>
-        /// <param name="certificatePath">Path to the certificate file.</param>
-        /// <param name="password">Optional password for PFX/P12 files.</param>
-        /// <returns>The loaded X509Certificate2.</returns>
-        private static X509Certificate2 LoadClientCertificate(string certificatePath, string password)
-        {
-            var fullPath = Path.GetFullPath(certificatePath);
-            var extension = Path.GetExtension(fullPath)?.ToLowerInvariant();
-
-            // PFX/P12 files may require a password
-            if (extension == ".pfx" || extension == ".p12")
-            {
-                return string.IsNullOrEmpty(password)
-                    ? new X509Certificate2(fullPath)
-                    : new X509Certificate2(fullPath, password);
-            }
-
-            // PEM/CER/CRT files typically don't require a password
-            return new X509Certificate2(fullPath);
-        }
     }
 }

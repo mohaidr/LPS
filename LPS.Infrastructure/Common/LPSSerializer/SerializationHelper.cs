@@ -7,6 +7,7 @@ using System.Reflection;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.NamingConventions;
 using System.Collections.Generic;
+using System.ComponentModel;
 using YamlDotNet.Serialization.TypeInspectors;
 using YamlDotNet.Core;
 using LPS.Infrastructure.Common.LPSSerializer;
@@ -23,6 +24,48 @@ namespace LPS.Infrastructure.Common
             Converters = { new JsonAliasConverter<object>() },
         };
         private static readonly DefaultValuesHandling YamlCurrentDefaultValuesHandling = DefaultValuesHandling.OmitDefaults;
+
+        public static bool OmitsYamlDefaults => (YamlCurrentDefaultValuesHandling & DefaultValuesHandling.OmitDefaults) != 0;
+        public static bool OmitsEmptyYamlValues => YamlCurrentDefaultValuesHandling == DefaultValuesHandling.OmitDefaults;
+
+        public static object GetYamlPropertyDefault(PropertyInfo property)
+        {
+            var declared = property.GetCustomAttribute<DefaultValueAttribute>();
+            return declared != null ? declared.Value
+                : property.PropertyType.IsValueType ? Activator.CreateInstance(property.PropertyType) : null;
+        }
+
+        public static IReadOnlyList<object> GetOmittedYamlPropertyValues(PropertyInfo property, object instance)
+        {
+            var values = new List<object>();
+            var declaredDefault = GetYamlPropertyDefault(property);
+            var clrDefault = property.PropertyType.IsValueType ? Activator.CreateInstance(property.PropertyType) : null;
+            var candidates = new List<object> { clrDefault, declaredDefault };
+            if (property.PropertyType == typeof(string)) candidates.Add(string.Empty);
+            var nullableType = Nullable.GetUnderlyingType(property.PropertyType);
+            if (nullableType != null) candidates.Add(Activator.CreateInstance(nullableType));
+            var member = property.GetCustomAttribute<YamlMemberAttribute>();
+            var name = member?.Alias ?? property.Name;
+            if (member?.ApplyNamingConventions != false) name = CamelCaseNamingConvention.Instance.Apply(name);
+            var serialize = typeof(SerializationHelper).GetMethod(nameof(SerializeToYaml))
+                .MakeGenericMethod(instance.GetType());
+            var original = property.GetValue(instance);
+            // Probe the real export pipeline, including cloning, cleanup, aliases and per-property YAML rules.
+            try
+            {
+                foreach (var candidate in candidates.Distinct())
+                {
+                    if (!property.CanWrite && !Equals(candidate, original)) continue;
+                    if (property.CanWrite) property.SetValue(instance, candidate);
+                    var yaml = (string)serialize.Invoke(null, new[] { instance });
+                    var exported = YamlDeserializer.Deserialize<Dictionary<string, object>>(yaml)
+                        ?? throw new InvalidOperationException("YAML export did not produce a property mapping.");
+                    if (!exported.ContainsKey(name)) values.Add(candidate);
+                }
+            }
+            finally { if (property.CanWrite) property.SetValue(instance, original); }
+            return values;
+        }
 
         private static readonly ISerializer YamlSerializer = new SerializerBuilder()
             .WithNamingConvention(CamelCaseNamingConvention.Instance)

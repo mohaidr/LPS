@@ -1,0 +1,50 @@
+@baseUrl = http://127.0.0.1:8010
+@collectionId = 00000000-0000-0000-0000-000000000001
+@planId = 00000000-0000-0000-0000-000000000002
+
+### List collections
+GET {{baseUrl}}/api/workspace/collections
+X-LPS-Workspace: 1
+
+### Create a collection; use the returned id below
+POST {{baseUrl}}/api/workspace/collections
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{ "name": "Payments" }
+
+### Read a collection (404 for a missing id)
+GET {{baseUrl}}/api/workspace/collections/{{collectionId}}
+X-LPS-Workspace: 1
+
+### Rename a collection
+PUT {{baseUrl}}/api/workspace/collections/{{collectionId}}
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{ "name": "Payment APIs" }
+
+### Move an existing saved test to the collection
+PUT {{baseUrl}}/api/workspace/collections/membership/{{planId}}
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{ "collectionId": "{{collectionId}}" }
+
+### Move a test to Unfiled
+PUT {{baseUrl}}/api/workspace/collections/membership/{{planId}}
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{ "collectionId": null }
+
+### Remove only the collection; keep its tests and run history
+DELETE {{baseUrl}}/api/workspace/collections/{{collectionId}}
+X-LPS-Workspace: 1
+
+### Invalid name (400)
+POST {{baseUrl}}/api/workspace/collections
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{ "name": " " }

@@ -1,0 +1,8 @@
+@baseUrl = http://127.0.0.1:8010
+
+### YAML export default metadata (read-only; no plan or request values)
+GET {{baseUrl}}/api/workspace/plan-defaults
+X-LPS-Workspace: 1
+
+### Workspace requests require the local Workspace header
+GET {{baseUrl}}/api/workspace/plan-defaults

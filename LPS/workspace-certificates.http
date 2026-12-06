@@ -1,0 +1,37 @@
+@baseUrl = http://127.0.0.1:8010
+
+### Upload a PFX/P12 from this computer. Replace the path and password below.
+POST {{baseUrl}}/api/workspace/certificates
+X-LPS-Workspace: 1
+Content-Type: multipart/form-data; boundary=certificate
+
+--certificate
+Content-Disposition: form-data; name="Password"
+
+replace-with-certificate-password
+--certificate
+Content-Disposition: form-data; name="Certificate"; filename="client.pfx"
+Content-Type: application/x-pkcs12
+
+< C:\certificates\client.pfx
+--certificate--
+
+### Missing file: 400 ProblemDetails
+POST {{baseUrl}}/api/workspace/certificates
+X-LPS-Workspace: 1
+Content-Type: multipart/form-data; boundary=certificate
+
+--certificate--
+
+### Send one request using the returned clientCertificatePath (no plan save)
+POST {{baseUrl}}/api/workspace/requests/send
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "url": "https://localhost:8443/",
+  "httpMethod": "GET",
+  "httpVersion": "1.1",
+  "clientCertificatePath": "C:\\replace-with-returned-path\\client.pfx",
+  "clientCertificatePassword": "replace-with-certificate-password"
+}
