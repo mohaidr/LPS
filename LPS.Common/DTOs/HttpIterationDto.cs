@@ -28,7 +28,15 @@ namespace LPS.UI.Common.DTOs
         public string StartupDelay { get; set; }
 
         // HTTP request details
-        public HttpRequestDto HttpRequest { get; set; }
+        public HttpRequestDto? HttpRequest { get; set; }
+
+        public string? BaseUrl { get; set; }
+
+        public List<HttpRequestDto>? HttpRequests { get; set; }
+
+        [JsonIgnore]
+        [YamlIgnore]
+        public IEnumerable<HttpRequestDto> Requests => HttpRequests != null ? HttpRequests : (HttpRequest == null ? [] : new[] { HttpRequest });
 
         // Maximize throughput (can be a variable)
         public string MaximizeThroughput { get; set; }
@@ -79,6 +87,7 @@ namespace LPS.UI.Common.DTOs
             targetDto = new HttpIterationDto
             {
                 Name = this.Name,
+                BaseUrl = this.BaseUrl,
                 StartupDelay = this.StartupDelay,
                 MaximizeThroughput = this.MaximizeThroughput,
                 Mode = this.Mode,
@@ -94,8 +103,19 @@ namespace LPS.UI.Common.DTOs
             };
 
             // Deep copy HttpRequest
-            HttpRequest.DeepCopy(out HttpRequestDto? copiedHttpRequest);
-            targetDto.HttpRequest = copiedHttpRequest;
+            if (HttpRequest != null)
+            {
+                HttpRequest.DeepCopy(out HttpRequestDto copiedHttpRequest);
+                targetDto.HttpRequest = copiedHttpRequest;
+            }
+            else
+                targetDto.HttpRequest = null;
+            if (HttpRequests != null)
+                targetDto.HttpRequests = HttpRequests.ConvertAll(request =>
+                {
+                    request.DeepCopy(out HttpRequestDto copy);
+                    return copy;
+                });
         }
     }
 

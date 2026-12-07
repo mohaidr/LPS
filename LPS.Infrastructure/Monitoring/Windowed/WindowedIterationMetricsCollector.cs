@@ -1,5 +1,7 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LPS.Domain;
@@ -7,6 +9,7 @@ using LPS.Domain.Common.Interfaces;
 using LPS.Domain.Domain.Common.Enums;
 using LPS.Domain.Domain.Common.Interfaces;
 using LPS.Infrastructure.Common.Interfaces;
+using LPS.Infrastructure.Monitoring.Metrics;
 
 namespace LPS.Infrastructure.Monitoring.Windowed
 {
@@ -40,6 +43,9 @@ namespace LPS.Infrastructure.Monitoring.Windowed
         public WindowedThroughputAggregator? ThroughputAggregator { get; set; }
         public WindowedResponseCodeAggregator? ResponseCodeAggregator { get; set; }
         public WindowedDataTransmissionAggregator? DataTransmissionAggregator { get; set; }
+        public IReadOnlyList<PageMetricAggregators> Pages { get; set; } = Array.Empty<PageMetricAggregators>();
+        public SequenceMetrics? Sequence { get; set; }
+        public SemaphoreSlim? AttributionGate { get; set; }
 
         public HttpIteration HttpIteration => _httpIteration;
 
@@ -70,8 +76,14 @@ namespace LPS.Infrastructure.Monitoring.Windowed
         {
             if (_disposed || _finalSnapshotSent || Interlocked.Exchange(ref _pushInProgress, 1) != 0) return;
 
+            var gateAcquired = false;
             try
             {
+                if (AttributionGate != null)
+                {
+                    await AttributionGate.WaitAsync();
+                    gateAcquired = true;
+                }
                 // Get authoritative status from IIterationStatusMonitor
                 var status = await _iterationStatusMonitor.GetTerminalStatusAsync(_httpIteration, CancellationToken.None);
                 if (_disposed) return;
@@ -107,6 +119,7 @@ namespace LPS.Infrastructure.Monitoring.Windowed
             }
             finally
             {
+                if (gateAcquired) AttributionGate!.Release();
                 Volatile.Write(ref _pushInProgress, 0);
             }
         }
@@ -157,6 +170,8 @@ namespace LPS.Infrastructure.Monitoring.Windowed
                     WindowEnd = windowEnd,
                     ExecutionStatus = executionStatus,
                     IsFinal = isFinal,
+                    Pages = _httpIteration.IsRequestSequence ? Pages.Select(page => page.GetWindowSnapshot(isFinal)).ToArray() : null,
+                    Sequence = _httpIteration.IsRequestSequence ? Sequence?.GetWindowData(isFinal) : null,
                     CoolingPeriods = _coolingTracker?.GetPeriods(_httpIteration.HttpRequest?.Url?.HostName ?? string.Empty,
                         _windowStart, windowEnd) ?? Array.Empty<CoolingPeriod>(),
                     

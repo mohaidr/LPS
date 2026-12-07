@@ -1,6 +1,8 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Text.Json.Serialization;
+using LPS.Infrastructure.Monitoring.Metrics;
 
 namespace LPS.Infrastructure.Monitoring.Cumulative
 {
@@ -19,6 +21,10 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
         public DateTime Timestamp { get; init; } = DateTime.UtcNow;
         public string ExecutionStatus { get; init; } = "Ongoing";
         public bool IsFinal { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<CumulativePageSnapshot>? Pages { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public SequenceMetricData? Sequence { get; init; }
 
         // Cumulative throughput data
         public CumulativeThroughputData? Throughput { get; init; }
@@ -37,6 +43,20 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
             Duration != null ||
             DataTransmission != null ||
             ResponseCodes != null;
+    }
+
+    public sealed class CumulativePageSnapshot
+    {
+        public Guid PageId { get; init; }
+        public int PageIndex { get; init; }
+        public string PageName { get; init; } = string.Empty;
+        public string TargetUrl { get; init; } = string.Empty;
+        public string HttpMethod { get; init; } = string.Empty;
+        public string HttpVersion { get; init; } = string.Empty;
+        public CumulativeThroughputData? Throughput { get; init; }
+        public CumulativeDurationData? Duration { get; init; }
+        public CumulativeResponseCodeData? ResponseCodes { get; init; }
+        public CumulativeDataTransmissionData? DataTransmission { get; init; }
     }
 
     public sealed class CumulativeThroughputData

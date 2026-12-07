@@ -11,7 +11,17 @@ service MetricsProtoService {
     rpc UpdateResponseMetrics(UpdateResponseMetricsRequest) returns (UpdateResponseMetricsResponse);
     rpc UpdateDataTransmission(UpdateDataTransmissionRequest) returns (UpdateDataTransmissionResponse);
     rpc UpdateDurationMetric(UpdateDurationMetricRequest) returns (UpdateDurationMetricResponse);
+    rpc UpdateSequenceMetrics(UpdateSequenceMetricsRequest) returns (UpdateSequenceMetricsResponse);
 }
+
+message UpdateSequenceMetricsRequest {
+    string request_id = 1;
+    bool started = 2;
+    double elapsed_ms = 3;
+    bool completed = 4;
+}
+
+message UpdateSequenceMetricsResponse {}
 
 message UpdateConnectionsRequest {
     string request_id = 1;

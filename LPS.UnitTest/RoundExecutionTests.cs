@@ -468,6 +468,62 @@ namespace LPS.UnitTest
                 new[] { CommandExecutionStatus.Completed, CommandExecutionStatus.Cancelled }));
         }
 
+        [Theory]
+        [InlineData(IterationMode.R, false, false)]
+        [InlineData(IterationMode.CRB, false, false)]
+        [InlineData(IterationMode.CRB, true, false)]
+        [InlineData(IterationMode.R, false, true)]
+        [InlineData(IterationMode.CRB, false, true)]
+        [InlineData(IterationMode.CRB, true, true)]
+        public async Task OrderedPages_ExecuteCompleteSequencesSeriallyForEachArrivingUser(IterationMode mode, bool maximizeThroughput, bool multiHost)
+        {
+            var round = CreateRound(new Round.SetupCommand { NumberOfClients = 3 }, mode: mode, maximizeThroughput: maximizeThroughput);
+            var iteration = Assert.IsType<HttpIteration>(Assert.Single(round.GetReadOnlyIterations()));
+            iteration.SetHttpRequests(new[] { "a", "b", "c" }.Select(page =>
+                new HttpRequest(new HttpRequest.SetupCommand
+                {
+                    Name = page, Url = new URL($"https://{(multiHost && page == "b" ? "other.example.com" : "example.com")}/{page}"), HttpMethod = "GET"
+                }, _logger, _operationId)), multiHost ? null : "https://example.com");
+            var active = new ConcurrentDictionary<string, int>();
+            _sendAsync = async (session, request, token) =>
+            {
+                Assert.Equal(1, active.AddOrUpdate(session, 1, (_, count) => count + 1));
+                await Task.Delay(10, token);
+                active[session]--;
+                return _response;
+            };
+
+            await RunAsync(round).WaitAsync(TimeSpan.FromSeconds(3));
+
+            var expected = mode == IterationMode.R ? new[] { "/a", "/b", "/c" } :
+                new[] { "/a", "/b", "/c", "/a", "/b", "/c" };
+            Assert.Equal(3 * expected.Length, _requests.Count);
+            foreach (var user in _requests.GroupBy(request => request.SessionId))
+            {
+                Assert.Equal(expected, user.Select(request => new Uri(request.Path).AbsolutePath));
+                if (multiHost)
+                    Assert.Equal(expected.Select(path => path == "/b" ? "other.example.com" : "example.com"),
+                        user.Select(request => new Uri(request.Path).Host));
+            }
+            Assert.All(iteration.HttpRequests, request => Assert.True(request.CaptureEveryResponse));
+        }
+
+        [Fact]
+        public async Task OrderedPages_TerminationInterruptsSequenceBeforeNextPage()
+        {
+            var round = CreateRound(new Round.SetupCommand { NumberOfClients = 1 });
+            var iteration = Assert.IsType<HttpIteration>(Assert.Single(round.GetReadOnlyIterations()));
+            iteration.SetHttpRequests(new[] { "a", "b" }.Select(page =>
+                new HttpRequest(new HttpRequest.SetupCommand { Url = new URL($"https://example.com/{page}"), HttpMethod = "GET" },
+                    _logger, _operationId)), "https://example.com");
+            _statuses.Setup(status => status.IsTerminatedAsync(It.IsAny<HttpIteration>(), It.IsAny<CancellationToken>()))
+                .Returns(() => Task.FromResult(!_requests.IsEmpty));
+
+            await RunAsync(round).WaitAsync(TimeSpan.FromSeconds(3));
+
+            Assert.EndsWith("/a", Assert.Single(_requests).Path);
+        }
+
         private Round CreateRound(Round.SetupCommand setup, int iterationCount = 1, int iterationStartupDelay = 0,
             IterationMode mode = IterationMode.R, bool maximizeThroughput = false)
         {

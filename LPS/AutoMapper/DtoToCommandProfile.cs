@@ -123,9 +123,14 @@ namespace LPS.AutoMapper
                 });
 
             // Map HttpRequestDto to HttpRequest.SetupCommand
-            // Do not apply placeholder resolver on (HttpMethod, HttpVersion, URL, HttpHeaders); the values should be resolved instantly when sending the request.
+            // Resolve URL scheme/hostname during mapping, leaving path/query bindings for send time.
             CreateMap<HttpRequestDto, HttpRequest.SetupCommand>()
-                .ForMember(dest => dest.Url, opt => opt.MapFrom(src => ResolveURLShemaAndHostName(new URL(src.URL))))
+                .ForMember(dest => dest.Url, opt => opt.MapFrom((src, dest, member, context) =>
+                    context.TryGetItems(out var items) && items.TryGetValue(nameof(HttpRequest.SetupCommand.SequenceUrl), out var value) &&
+                    value is LPS.Domain.LPSRequest.LPSHttpRequest.RequestSequenceUrl sequenceUrl
+                        ? ResolveURLShemaAndHostName(new URL(sequenceUrl.Url))
+                        : ResolveURLShemaAndHostName(new URL(src.URL))))
+                .ForMember(dest => dest.SequenceUrl, opt => opt.Ignore())
                 .ForMember(dest => dest.HttpMethod, opt => opt.MapFrom(src => src.HttpMethod))
                 .ForMember(dest => dest.HttpVersion, opt => opt.MapFrom(src => src.HttpVersion))
                 .ForMember(dest => dest.SkipIf, opt => opt.MapFrom(src => src.SkipIf))

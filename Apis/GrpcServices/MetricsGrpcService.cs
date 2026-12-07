@@ -29,6 +29,13 @@ namespace Apis.Services
             _cts = cts;
         }
 
+        public override async Task<UpdateSequenceMetricsResponse> UpdateSequenceMetrics(UpdateSequenceMetricsRequest request, ServerCallContext context)
+        {
+            await _metricsService.UpdateSequenceMetricsAsync(Guid.Parse(request.RequestId), request.Started,
+                request.ElapsedMs, request.Completed, context.CancellationToken);
+            return new UpdateSequenceMetricsResponse();
+        }
+
         public override async Task<UpdateConnectionsResponse> UpdateConnections(UpdateConnectionsRequest request, ServerCallContext context)
         {
             try

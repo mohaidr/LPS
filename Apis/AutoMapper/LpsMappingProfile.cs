@@ -66,11 +66,14 @@ namespace Apis.AutoMapper
                 .ForMember(d => d.FailureRules, m => m.MapFrom(s => s.FailureRules != null
                     ? s.FailureRules.Select(fr => new FailureRuleDto { Metric = fr.Metric, ErrorStatusCodes = fr.ErrorStatusCodes }).ToList()
                     : new List<FailureRuleDto>()))
-                .ForMember(d => d.HttpRequest, m => m.MapFrom(s => s.HttpRequest));
+                .ForMember(d => d.BaseUrl, m => m.MapFrom(s => s.BaseUrl))
+                .ForMember(d => d.Requests, m => m.Ignore())
+                .ForMember(d => d.HttpRequests, m => m.MapFrom(s => s.IsRequestSequence ? s.HttpRequests : null))
+                .ForMember(d => d.HttpRequest, m => m.MapFrom(s => s.IsRequestSequence ? null : s.HttpRequest));
 
             // HttpRequest -> HttpRequestDto
             CreateMap<HttpRequest, HttpRequestDto>()
-                .ForMember(d => d.URL, m => m.MapFrom(s => s.Url.Url))
+                .ForMember(d => d.URL, m => m.MapFrom(s => s.SequenceUrl != null ? s.SequenceUrl.Path : s.Url.Url))
                 .ForMember(d => d.HttpMethod, m => m.MapFrom(s => s.HttpMethod))
                 .ForMember(d => d.SkipIf, m => m.MapFrom(s => s.SkipIf))
                 .ForMember(d => d.HttpVersion, m => m.MapFrom(s => s.HttpVersion))

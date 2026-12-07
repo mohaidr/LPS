@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Text;
 using LPS.Infrastructure.Monitoring.Cumulative;
 using LPS.Infrastructure.Monitoring.Windowed;
+using LPS.Infrastructure.Monitoring.Metrics;
 
 namespace LPS.Infrastructure.Monitoring.MetricsServices
 {
@@ -66,6 +67,27 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 lines.Add(ConvertIterationFinalStatus(tags, snapshot.ExecutionStatus, timestamp));
             }
 
+            if (snapshot.Pages != null)
+            {
+                foreach (var page in snapshot.Pages)
+                {
+                    var pageTags = BuildPageTags(snapshot.PlanName, snapshot.TestStartTime, snapshot.RoundName,
+                        snapshot.IterationName, page.TargetUrl, page.PageId, page.PageIndex, page.PageName);
+                    var pageLines = new List<string>();
+                    if (page.Duration != null) pageLines.AddRange(ConvertWindowedDuration(pageTags, page.Duration, timestamp));
+                    if (page.Throughput != null)
+                        pageLines.Add(ConvertWindowedThroughput(pageTags, page.Throughput,
+                            page.Throughput is { RequestsCount: 0, MaxConcurrentRequests: 0, SkippedRequestsCount: 0, SuccessfulRequestCount: 0, FailedRequestsCount: 0 }
+                                && (page.Duration?.TotalTime.Count ?? 0) == 0
+                                && (page.DataTransmission?.DataSent ?? 0) == 0 && (page.DataTransmission?.DataReceived ?? 0) == 0
+                                && page.ResponseCodes?.ResponseSummaries.Exists(summary => summary.Count > 0) != true,
+                            (snapshot.WindowEnd - snapshot.WindowStart).TotalMilliseconds, timestamp));
+                    if (page.ResponseCodes != null) pageLines.AddRange(ConvertWindowedResponseCodes(pageTags, page.ResponseCodes, timestamp));
+                    if (page.DataTransmission != null) pageLines.Add(ConvertWindowedDataTransmission(pageTags, page.DataTransmission, timestamp));
+                    lines.AddRange(pageLines.ConvertAll(line => "windowed_page_" + line.Substring("windowed_".Length)));
+                }
+            }
+            if (snapshot.Sequence != null) lines.Add(ConvertSequence("windowed_sequences", tags, snapshot.Sequence, timestamp));
             return string.Join("\n", lines);
         }
 
@@ -108,8 +130,33 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 lines.Add(ConvertIterationFinalStatus(tags, snapshot.ExecutionStatus, timestamp));
             }
 
+            if (snapshot.Pages != null)
+            {
+                foreach (var page in snapshot.Pages)
+                {
+                    var pageTags = BuildPageTags(snapshot.PlanName, snapshot.TestStartTime, snapshot.RoundName,
+                        snapshot.IterationName, page.TargetUrl, page.PageId, page.PageIndex, page.PageName);
+                    var pageLines = new List<string>();
+                    if (page.Duration != null) pageLines.AddRange(ConvertCumulativeDuration(pageTags, page.Duration, timestamp));
+                    if (page.Throughput != null) pageLines.Add(ConvertCumulativeThroughput(pageTags, page.Throughput, timestamp));
+                    if (page.ResponseCodes != null) pageLines.AddRange(ConvertCumulativeResponseCodes(pageTags, page.ResponseCodes, timestamp));
+                    if (page.DataTransmission != null) pageLines.Add(ConvertCumulativeDataTransmission(pageTags, page.DataTransmission, timestamp));
+                    lines.AddRange(pageLines.ConvertAll(line => "cumulative_page_" + line.Substring("cumulative_".Length)));
+                }
+            }
+            if (snapshot.Sequence != null) lines.Add(ConvertSequence("cumulative_sequences", tags, snapshot.Sequence, timestamp));
             return string.Join("\n", lines);
         }
+
+        private static string BuildPageTags(string planName, DateTime testStartTime, string roundName,
+            string iterationName, string targetUrl, Guid pageId, int pageIndex, string pageName) =>
+            BuildCommonTags(planName, testStartTime, roundName, iterationName, targetUrl) +
+            $",page_id={pageId},page_index={pageIndex},page_name={EscapeTag(pageName)}";
+
+        private static string ConvertSequence(string measurement, string tags, SequenceMetricData data, long timestamp) =>
+            BuildLine(measurement, tags,
+                $"started_count={data.StartedCount}i,completed_count={data.CompletedCount}i,interrupted_count={data.InterruptedCount}i," +
+                $"duration_count={data.Duration.Count}i,{BuildTimingFields(data.Duration)}", timestamp);
 
         #region Windowed Conversion Methods
 

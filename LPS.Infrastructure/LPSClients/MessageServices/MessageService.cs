@@ -14,6 +14,7 @@ using LPS.Domain.LPSSession;
 using System.Net.Http.Headers;
 using LPS.Infrastructure.LPSClients.CachService;
 using System.Net.Mime;
+using LPS.Domain.LPSRequest.LPSHttpRequest;
 
 namespace LPS.Infrastructure.LPSClients.MessageServices
 {
@@ -34,7 +35,13 @@ namespace LPS.Infrastructure.LPSClients.MessageServices
             // Resolve placeholders for HttpVersion, HttpMethod, URL
             var resolvedHttpVersion = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(httpRequest.HttpVersion, sessionId, token);
             var resolvedHttpMethod = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(httpRequest.HttpMethod, sessionId, token);
-            var resolvedUrl = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(httpRequest.Url.Url, sessionId, token);
+            var resolvedUrl = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(
+                httpRequest.SequenceUrl?.Path ?? httpRequest.Url.Url, sessionId, token);
+            if (httpRequest.SequenceUrl is { } sequenceUrl && !RequestSequenceUrl.IsAbsolute(resolvedUrl))
+            {
+                var baseUrl = await _placeHolderResolver.ResolvePlaceholdersAsync<string>(sequenceUrl.BaseUrl, sessionId, token);
+                resolvedUrl = new RequestSequenceUrl(baseUrl, resolvedUrl).Url;
+            }
             bool supportsContent = SupportsContent(resolvedHttpMethod);
             var raw = supportsContent && httpRequest.Payload?.Type == Payload.PayloadType.Raw
                 ? await _placeHolderResolver.ResolvePlaceholdersAsync<string>(httpRequest.Payload.RawValue, sessionId, token) ?? string.Empty

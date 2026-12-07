@@ -12,6 +12,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
     internal sealed class HostExecutionStatusTracker
     {
         private readonly ConcurrentDictionary<HostKey, ConcurrentDictionary<System.Guid, System.Func<EntityExecutionStatus>>> _hosts = new();
+        private readonly ConcurrentDictionary<HostKey, ConcurrentDictionary<System.Guid, byte>> _metricIds = new();
         private readonly IIterationStatusMonitor? _statusMonitor;
 
         public HostExecutionStatusTracker(IIterationStatusMonitor? statusMonitor)
@@ -19,7 +20,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             _statusMonitor = statusMonitor;
         }
 
-        internal void Track(HostKey hostKey, HttpIteration iteration)
+        internal void Track(HostKey hostKey, HttpIteration iteration, System.Guid requestId)
         {
             if (_statusMonitor == null) return;
 
@@ -28,6 +29,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 iteration.Id,
                 () => _statusMonitor.GetTerminalStatusAsync(iteration, CancellationToken.None)
                     .AsTask().GetAwaiter().GetResult());
+            _metricIds.GetOrAdd(hostKey, static _ => new())
+                .TryAdd(iteration.IsRequestSequence ? requestId : iteration.Id, 0);
         }
 
         internal void Track(
@@ -54,6 +57,9 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 ? HostExecutionStatus.Completed
                 : HostExecutionStatus.Ongoing;
         }
+
+        internal System.Collections.Generic.IReadOnlyCollection<System.Guid> GetMetricIds(HostKey hostKey) =>
+            _metricIds.TryGetValue(hostKey, out var ids) ? ids.Keys.ToArray() : GetIterationIds(hostKey);
     }
 
     internal enum HostExecutionStatus

@@ -61,6 +61,10 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                             {
                                 if (variableDtoValidator.Validate(captureDto).IsValid)
                                 {
+                                    if (selectedIteration.HttpRequests != null)
+                                    {
+                                        throw new ArgumentException("For an ordered iteration, configure capture on the individual page in the plan or Workspace.");
+                                    }
                                     if (selectedIteration.HttpRequest != null)
                                     {
                                         selectedIteration.HttpRequest.Capture = captureDto;

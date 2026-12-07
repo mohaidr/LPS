@@ -45,8 +45,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             IRuntimeOperationIdProvider runtimeOperationIdProvider,
             IMetricsVariableService metricsVariableService,
             ILiveMetricDataStore metricDataStore,
-            LiveMetricsPublishingOptions publishingOptions)
-            : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore)
+            LiveMetricsPublishingOptions publishingOptions, HttpRequest pageRequest = null)
+            : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore, pageRequest)
         {
             _httpIteration = httpIteration ?? throw new ArgumentNullException(nameof(httpIteration));
             _roundName = roundName ?? throw new ArgumentNullException(nameof(roundName));
@@ -60,9 +60,9 @@ namespace LPS.Infrastructure.Monitoring.Metrics
                 _roundName,
                 httpIteration.Id,
                 httpIteration.Name,
-                httpIteration.HttpRequest.HttpMethod,
-                httpIteration.HttpRequest.Url.Url,
-                httpIteration.HttpRequest.HttpVersion);
+                MetricRequest.HttpMethod,
+                MetricRequest.Url.Url,
+                MetricRequest.HttpVersion);
 
             // Seed an initial snapshot
             PushMetricAsync(_snapshot.CreateCopy(), CancellationToken.None).Wait();
@@ -177,6 +177,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
 
         private void UpdateMetrics()
         {
+            if (IsPage)
+                _requestsCount = GetRequestsCount();
             double elapsedSec = _watch.Elapsed.TotalSeconds;
             if (elapsedSec < 0.001) elapsedSec = 0.001; // guard early ticks
 
@@ -193,18 +195,13 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             _snapshot.UpdateAverageBytes(allBps, wallMs);
         }
 
-        private async Task PushMetricAsync(DataTransmissionMetricSnapshot snapshot, CancellationToken token)
-        {
-            var json = JsonSerializer.Serialize(snapshot, MetricJsonSerializerOptions);
-
-            await _metricsVariableService.PutMetricAsync(_roundName, _httpIteration.Name, MetricName, json, token);
-            await _metricDataStore.PushAsync(_httpIteration, snapshot, token);
-        }
+        private Task PushMetricAsync(DataTransmissionMetricSnapshot snapshot, CancellationToken token) =>
+            PublishAsync(snapshot, _metricsVariableService, _roundName, MetricName, token);
 
         // Read the canonical lifetime RequestsCount from Throughput snapshot
         private int GetRequestsCount()
         {
-            if (_metricDataStore.TryGetLatest(_httpIteration.Id, LPSMetricType.Throughput, out ThroughputMetricSnapshot t))
+            if (_metricDataStore.TryGetLatest(MetricId, LPSMetricType.Throughput, out ThroughputMetricSnapshot t))
                 return t.RequestsCount;
             return 0;
         }
@@ -224,11 +221,15 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         /// Similar to how WindowedDataTransmissionAggregator.GetWindowDataAndReset() works, but does NOT reset.
         /// </summary>
         #nullable enable
-        public CumulativeDataTransmissionData? GetCumulativeData()
+        public CumulativeDataTransmissionData? GetCumulativeData(bool refresh = false)
         {
             _semaphore.Wait();
             try
             {
+                if (refresh)
+                    _requestsCount = GetRequestsCount();
+                if (refresh || IsPage)
+                    UpdateMetrics();
                 return new CumulativeDataTransmissionData
                 {
                     DataSent = _snapshot.DataSent,

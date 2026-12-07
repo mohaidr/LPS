@@ -15,6 +15,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         ValueTask DecreaseConnectionsCountAsync(CancellationToken token);
         ValueTask IncreaseSkippedRequestsCountAsync(CancellationToken token);
         ValueTask UpdateResponseAsync(HttpResponse.SetupCommand response, CancellationToken token);
+        void RecordRuleResult(bool failed);
         ValueTask UpdateDurationAsync(DurationMetricType metricType, double valueMs, CancellationToken token);
         ValueTask UpdateDataSentAsync(double totalBytes, CancellationToken token);
         ValueTask UpdateDataReceivedAsync(double totalBytes, CancellationToken token);
@@ -28,6 +29,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         IHostMetricsAggregator GetOrCreate(System.Uri targetUri, System.Guid requestId);
         IHostMetricsAggregator GetOrCreate(HostKey hostKey);
         IHostMetricsAggregator GetOrCreate(HostKey hostKey, System.Guid requestId);
+        ValueTask<bool?> ClassifyResponseAsync(System.Guid requestId, int statusCode, CancellationToken token);
         bool TryGet(HostKey hostKey, out IHostMetricsAggregator aggregator);
         IReadOnlyList<HostCumulativeMetricsSnapshot> GetLatestCumulativeSnapshots();
         void Prefill();

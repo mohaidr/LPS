@@ -14,6 +14,7 @@ namespace LPS.Infrastructure.Common.Interfaces
     /// </summary>
     public interface IMetricsService
     {
+        ValueTask UpdateSequenceMetricsAsync(Guid requestId, bool started, double elapsedMs, bool completed, CancellationToken token);
         /// <summary>
         /// Attempts to increment the active connections count for the specified request.
         /// </summary>

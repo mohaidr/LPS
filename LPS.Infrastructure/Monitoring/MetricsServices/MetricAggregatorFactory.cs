@@ -2,6 +2,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
 using LPS.Infrastructure.Common.Interfaces;
@@ -25,7 +26,8 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
         private readonly IRuleService _rulesService;
         private readonly LiveMetricsPublishingOptions _publishingOptions;
 
-        private sealed record Entry(HttpIteration Iteration, IReadOnlyList<IMetricAggregator> Aggregators);
+        private sealed record Entry(HttpIteration Iteration, IReadOnlyList<IMetricAggregator> Aggregators,
+            IReadOnlyList<PageMetricAggregators> Pages, SequenceMetrics Sequence, SemaphoreSlim AttributionGate);
 
         private readonly ConcurrentDictionary<Guid, Lazy<Entry>> _cache =
             new(Environment.ProcessorCount, 31);
@@ -56,7 +58,12 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
             var lazy = _cache.GetOrAdd(iteration.Id, _ =>
                 new Lazy<Entry>(() => new Entry(
                     iteration,
-                    CreateAggregators(roundName, iteration)),
+                    CreateAggregators(roundName, iteration),
+                    iteration.IsRequestSequence
+                        ? iteration.HttpRequests.Select((request, index) => new PageMetricAggregators(request, index,
+                            CreateAggregators(roundName, iteration, request))).ToArray()
+                        : Array.Empty<PageMetricAggregators>(),
+                    iteration.IsRequestSequence ? new SequenceMetrics() : null, new SemaphoreSlim(1, 1)),
                     isThreadSafe: true));
 
             return lazy.Value.Aggregators;
@@ -77,6 +84,25 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
         public IEnumerable<HttpIteration> Iterations =>
             _cache.Values.Where(l => l.IsValueCreated).Select(l => l.Value.Iteration);
 
+        public IReadOnlyList<PageMetricAggregators> GetPages(Guid iterationId) => _cache[iterationId].Value.Pages;
+        public SequenceMetrics GetSequence(Guid iterationId) => _cache[iterationId].Value.Sequence
+            ?? throw new InvalidOperationException("Sequence telemetry requires an ordered request sequence.");
+        public SemaphoreSlim GetAttributionGate(Guid iterationId) => _cache[iterationId].Value.AttributionGate;
+
+        public bool TryGetForRequest(Guid requestId, out IReadOnlyList<IMetricAggregator> aggregators)
+        {
+            foreach (var lazy in _cache.Values.Where(entry => entry.IsValueCreated))
+            {
+                var entry = lazy.Value;
+                if (!entry.Iteration.HttpRequests.Any(request => request.Id == requestId)) continue;
+                var page = entry.Pages.SingleOrDefault(value => value.Request.Id == requestId);
+                aggregators = page == null ? entry.Aggregators : entry.Aggregators.Concat(page.Aggregators).ToArray();
+                return true;
+            }
+            aggregators = Array.Empty<IMetricAggregator>();
+            return false;
+        }
+
         // Do not use the remove before we separate the metrics data from the aggregator
         // Because of a bad design, currently removing the aggregators means we have no reach to the metrics data snapshots
         public bool Remove(Guid iterationId, bool dispose = true)
@@ -84,7 +110,7 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
             if (_cache.TryRemove(iterationId, out var lazy))
             {
                 if (dispose && lazy.IsValueCreated)
-                    DisposeAggregators(lazy.Value.Aggregators);
+                    DisposeEntry(lazy.Value);
                 return true;
             }
             return false;
@@ -97,21 +123,21 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
 
             if (dispose)
             {
-                foreach (var e in entries) DisposeAggregators(e.Aggregators);
+                foreach (var e in entries) DisposeEntry(e);
             }
         }
 
-        private IReadOnlyList<IMetricAggregator> CreateAggregators(string roundName, HttpIteration httpIteration)
+        private IReadOnlyList<IMetricAggregator> CreateAggregators(string roundName, HttpIteration httpIteration, HttpRequest pageRequest = null)
         {
             // Cumulative aggregators (these write to the metric data store)
             // Note: Stopwatches in ThroughputMetricAggregator and DataTransmissionMetricAggregator
             // are started lazily on first data record, not at creation time.
             var cumulative = new List<IMetricAggregator>
             {
-                new ResponseCodeMetricAggregator(httpIteration, roundName, _logger, _op, _metricsVarSvc, _metricDataStore, _publishingOptions),
-                new DurationMetricAggregator(httpIteration, roundName, _logger, _op, _metricsVarSvc, _metricDataStore, _publishingOptions),
-                new ThroughputMetricAggregator(httpIteration, roundName , _logger, _op, _metricsVarSvc, _rulesService, _metricDataStore, _publishingOptions),
-                new DataTransmissionMetricAggregator(httpIteration, roundName, _logger, _op, _metricsVarSvc, _metricDataStore, _publishingOptions)
+                new ResponseCodeMetricAggregator(httpIteration, roundName, _logger, _op, _metricsVarSvc, _metricDataStore, _publishingOptions, pageRequest),
+                new DurationMetricAggregator(httpIteration, roundName, _logger, _op, _metricsVarSvc, _metricDataStore, _publishingOptions, pageRequest),
+                new ThroughputMetricAggregator(httpIteration, roundName , _logger, _op, _metricsVarSvc, _rulesService, _metricDataStore, _publishingOptions, pageRequest),
+                new DataTransmissionMetricAggregator(httpIteration, roundName, _logger, _op, _metricsVarSvc, _metricDataStore, _publishingOptions, pageRequest)
             };
 
             // Windowed aggregators (lightweight - no queue/coordinator dependency)
@@ -140,6 +166,12 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
         {
             foreach (var a in aggregators)
                 if (a is IDisposable d) d.Dispose();
+        }
+
+        private static void DisposeEntry(Entry entry)
+        {
+            DisposeAggregators(entry.Aggregators);
+            foreach (var page in entry.Pages) DisposeAggregators(page.Aggregators);
         }
 
         public void Dispose() => Clear(dispose: true);

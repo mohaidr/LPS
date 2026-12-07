@@ -1,5 +1,7 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LPS.Domain;
@@ -37,6 +39,9 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
         public DurationMetricAggregator? DurationAggregator { get; set; }
         public ResponseCodeMetricAggregator? ResponseCodeAggregator { get; set; }
         public DataTransmissionMetricAggregator? DataTransmissionAggregator { get; set; }
+        public IReadOnlyList<PageMetricAggregators> Pages { get; set; } = Array.Empty<PageMetricAggregators>();
+        public SequenceMetrics? Sequence { get; set; }
+        public SemaphoreSlim? AttributionGate { get; set; }
 
         public HttpIteration HttpIteration => _httpIteration;
 
@@ -65,11 +70,22 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
         {
             if (_disposed || _finalSnapshotSent || Interlocked.Exchange(ref _pushInProgress, 1) != 0) return;
 
+            var gateAcquired = false;
             try
             {
+                if (AttributionGate != null)
+                {
+                    await AttributionGate.WaitAsync();
+                    gateAcquired = true;
+                }
                 // Get authoritative status from IIterationStatusMonitor
                 var status = await _iterationStatusMonitor.GetTerminalStatusAsync(_httpIteration, CancellationToken.None);
                 if (_disposed) return;
+                if (status is EntityExecutionStatus.NotStarted or EntityExecutionStatus.Scheduled) return;
+                if (_httpIteration.IsRequestSequence)
+                {
+                    foreach (var page in Pages) await page.ReconcileAsync(CancellationToken.None);
+                }
 
                 switch (status)
                 {
@@ -110,6 +126,7 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
             }
             finally
             {
+                if (gateAcquired) AttributionGate!.Release();
                 Volatile.Write(ref _pushInProgress, 0);
             }
         }
@@ -123,7 +140,7 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
                 string? targetUrl = null;
                 var throughput = ThroughputAggregator?.GetCumulativeData(out targetUrl);
                 var duration = DurationAggregator?.GetCumulativeData();
-                var dataTransmission = DataTransmissionAggregator?.GetCumulativeData();
+                var dataTransmission = DataTransmissionAggregator?.GetCumulativeData(refresh: isFinal);
                 var responseCodes = ResponseCodeAggregator?.GetCumulativeData();
 
                 // Get target URL from throughput aggregator or fall back to iteration's URL
@@ -140,6 +157,8 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
                     Timestamp = DateTime.UtcNow,
                     ExecutionStatus = executionStatus,
                     IsFinal = isFinal,
+                    Pages = _httpIteration.IsRequestSequence ? Pages.Select(page => page.GetCumulativeSnapshot()).ToArray() : null,
+                    Sequence = _httpIteration.IsRequestSequence ? Sequence?.GetCumulativeData() : null,
                     Throughput = throughput,
                     Duration = duration,
                     DataTransmission = dataTransmission,

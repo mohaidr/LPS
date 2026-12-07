@@ -4,6 +4,72 @@
 
 The metrics monitoring system collects, aggregates, and pushes real-time metrics to the dashboard during load test execution.
 
+## Ordered Request Sequences (Pages)
+
+Explicit `httpRequests` sequences retain the iteration's aggregate metrics and
+iteration-level rules. Each HTTP step additionally appears in the ordered `pages`
+array on cumulative/windowed dashboard snapshots and saved history. The supported
+single-page `httpRequest` shorthand and older history omit `pages` and `sequence`.
+Aggregate calculations and publication cadence remain unchanged. Dashboard
+selection defaults to the existing iteration/All pages view; individual pages
+are opt-in detail views, not replacement aggregate KPIs. Sequence statistics are
+additive backend telemetry and do not replace the displayed HTTP request count.
+
+Each page carries `pageId` (stable request ID), zero-based `pageIndex`, `pageName`
+(configured request name or `Page N`), `targetUrl`, `httpMethod`, and `httpVersion`.
+Its `throughput`, `duration`, `responseCodes`, and `dataTransmission` use the same
+metric shapes as the parent snapshot. Unobserved cumulative page timings are null.
+The live metrics API instead uses the existing `connectionMetrics`, `timeMetrics`,
+`responseBreakDownMetrics`, and `dataTransmissionMetrics` fields within each page.
+Subscribe to the iteration's existing SignalR events to receive its complete page
+array; pages are not independent iteration entities. The live API also includes
+cumulative `sequence` statistics when the iteration is registered for collection.
+
+`RequestCount` and `BatchSize` configure sequence repetitions. Metric
+`throughput.requestsCount` still counts actual HTTP attempts, including retries.
+Each observation contributes once to the parent and once to its matching page;
+host counters count the attempt only once. Do not sum parent and page counts
+together. A per-iteration attribution gate keeps concurrent observations and
+window boundaries consistent across the parent/page aggregates. Page aggregation
+does not republish the parent's rule variables or shared event counters.
+Page timing collectors have no EventSource: all shared counter writes, including
+TCP-handshake timing, remain parent-only. A telemetry update must not manufacture
+an HTTP failure after a successful response has already been recorded.
+Final cumulative collection refreshes parent transmission from its current byte
+counters and reconciled request count, so short runs retain their last bytes and
+per-request averages. This local snapshot refresh does not publish live metrics
+or rule variables, and regular transmission publishing keeps its existing cadence.
+
+Pages can target independent HTTP(S) origins. Iteration aggregates include only
+their own pages across those origins; host counts, timings, codes, and transfers
+use the actual resolved request origin. Host response events carry the request ID
+so success/failure classification uses that request's iteration rules, including
+custom error status codes and dynamically captured target URLs. Worker IDs are
+translated through entity discovery on the master. Master and workers must use
+matching builds; missing response request IDs fail explicitly rather than mix
+unattributed results with host-local outcomes. Whole URL bindings remain bindings
+in page metadata, and the UI omits a host count when any page's origin is unknown.
+
+The domain-owned `IMetricsDataMonitor.RecordSequenceStartedAsync` and
+`RecordSequenceFinishedAsync` port reports repetition lifecycle separately from
+HTTP observations. The `sequence` object contains `startedCount`, `completedCount`,
+`interruptedCount`, and full-sequence `duration` statistics (count, sum, average,
+min/max, and percentiles). Interrupted repetitions also contribute elapsed time;
+completion does not imply every HTTP response succeeded. Cumulative statistics
+span the run; windowed statistics reset at each boundary, with duration attributed
+to the window where the repetition ends.
+
+InfluxDB keeps existing parent measurement names unchanged. Page observations use
+separate `cumulative_page_*` and `windowed_page_*` measurements tagged with
+`page_id`, `page_index`, and `page_name`. Sequence totals use
+`cumulative_sequences` and `windowed_sequences`, preventing existing queries
+from summing the same observations twice. Distributed workers match each page by
+ordered position, even when local request IDs differ; page zero retains the
+existing iteration discovery name so iteration monitoring remains compatible.
+The gRPC live query accepts an optional `pageId`; omitting it keeps parent-only
+results. SignalR dispatch uses the union of iteration/all groups to deliver each
+snapshot only once to a client subscribed to both.
+
 ## Flow
 
 1. **Coordinators start**

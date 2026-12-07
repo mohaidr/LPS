@@ -24,6 +24,11 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         private readonly DateTime _startedAt = DateTime.UtcNow;
         private DateTime _windowStartedAt = DateTime.UtcNow;
         private bool _disposed;
+        private long _successful;
+        private long _failed;
+        private long _lastWindowSuccessful;
+        private long _lastWindowFailed;
+        private bool _hasRuleResults;
 
         public HostMetricsAggregator(HostKey hostKey)
         {
@@ -69,6 +74,18 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             await _windowedDuration.UpdateAsync(metricType, valueMs, token).ConfigureAwait(false);
         }
 
+        public void RecordRuleResult(bool failed)
+        {
+            ThrowIfDisposed();
+            if (failed) Interlocked.Increment(ref _failed);
+            else Interlocked.Increment(ref _successful);
+            Volatile.Write(ref _hasRuleResults, true);
+        }
+
+        private HostFailureCounts? RuleCounts => Volatile.Read(ref _hasRuleResults)
+            ? new HostFailureCounts(Interlocked.Read(ref _successful), Interlocked.Read(ref _failed))
+            : null;
+
         public async ValueTask UpdateDataSentAsync(double totalBytes, CancellationToken token)
         {
             ThrowIfDisposed();
@@ -88,6 +105,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             ThrowIfDisposed();
             var timestamp = DateTime.UtcNow;
             var elapsedSeconds = Math.Max((timestamp - _startedAt).TotalSeconds, 0.001);
+            counts = RuleCounts ?? counts;
             var throughput = _cumulativeThroughput.GetCumulativeData(elapsedSeconds, counts.Successful, counts.Failed);
 
             return new HostCumulativeMetricsSnapshot
@@ -109,6 +127,14 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 ThrowIfDisposed();
                 var windowEnd = DateTime.UtcNow;
                 var elapsedSeconds = Math.Max((windowEnd - _windowStartedAt).TotalSeconds, 0.001);
+                if (RuleCounts is { } total)
+                {
+                    windowCounts = new HostFailureCounts(
+                        Math.Max(0, total.Successful - _lastWindowSuccessful),
+                        Math.Max(0, total.Failed - _lastWindowFailed));
+                    _lastWindowSuccessful = total.Successful;
+                    _lastWindowFailed = total.Failed;
+                }
                 var snapshot = new HostWindowedMetricsSnapshot
                 {
                     HostKey = HostKey,

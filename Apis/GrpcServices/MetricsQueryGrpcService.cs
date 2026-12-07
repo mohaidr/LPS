@@ -34,7 +34,8 @@ namespace LPS.Infrastructure.Monitoring.GRPCServices
             IterationName = s.IterationName,
             HttpMethod = s.HttpMethod,
             Url = s.URL,
-            HttpVersion = s.HttpVersion
+            HttpVersion = s.HttpVersion,
+            PageId = s.PageId?.ToString() ?? string.Empty
         };
 
         /// <summary>
@@ -183,7 +184,10 @@ namespace LPS.Infrastructure.Monitoring.GRPCServices
                 // Try all candidate metric types for this snapshot kind (handles enum naming differences like Duration/ResponseTime).
                 foreach (var mt in metricTypes)
                 {
-                    if (_metricDataStore.TryGetLatest<TSnapshot>(iteration.Id, mt, out var s) && s != null)
+                    var metricId = string.IsNullOrEmpty(request.PageId) ? iteration.Id :
+                        Guid.TryParse(request.PageId, out var pageId) && iteration.IsRequestSequence &&
+                        iteration.HttpRequests.Any(page => page.Id == pageId) ? pageId : Guid.Empty;
+                    if (_metricDataStore.TryGetLatest<TSnapshot>(metricId, mt, out var s) && s != null)
                     {
                         snapshot = s;
                         break;
@@ -236,6 +240,8 @@ namespace LPS.Infrastructure.Monitoring.GRPCServices
 
             if (!string.IsNullOrEmpty(request.IterationId))
                 checks.Add(d.IterationId.ToString() == request.IterationId);
+            if (!string.IsNullOrEmpty(request.PageId))
+                checks.Add(d.PageId?.ToString() == request.PageId);
 
             if (!string.IsNullOrEmpty(request.IterationName))
                 checks.Add(d.IterationName == request.IterationName);

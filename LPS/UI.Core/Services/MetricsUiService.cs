@@ -21,6 +21,7 @@ namespace LPS.UI.Core.Services
         private readonly IIterationStatusMonitor _status;
         private readonly IRuntimeOperationIdProvider _op;
         private readonly ILogger _logger;
+        private readonly IMetricAggregatorFactory _factory;
         IEntityRepositoryService _entityRepositoryService;
 
         public MetricsUiService(
@@ -28,13 +29,15 @@ namespace LPS.UI.Core.Services
             IIterationStatusMonitor iterationStatusMonitor,
             IEntityRepositoryService entityRepositoryService,
             IRuntimeOperationIdProvider runtimeOperationIdProvider,
-            ILogger logger)
+            ILogger logger,
+            IMetricAggregatorFactory metricAggregatorFactory)
         {
             _store = metricDataStore ?? throw new ArgumentNullException(nameof(metricDataStore));
             _status = iterationStatusMonitor ?? throw new ArgumentNullException(nameof(iterationStatusMonitor));
             _entityRepositoryService = entityRepositoryService?? throw new ArgumentNullException(nameof(entityRepositoryService));
             _op = runtimeOperationIdProvider ?? throw new ArgumentNullException(nameof(runtimeOperationIdProvider));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            _factory = metricAggregatorFactory ?? throw new ArgumentNullException(nameof(metricAggregatorFactory));
         }
 
         public Task<IReadOnlyList<MetricDataDto>> LatestForIterationAsync(Guid iterationId, CancellationToken token = default) =>
@@ -108,6 +111,11 @@ namespace LPS.UI.Core.Services
                 var dto = new MetricDataDto
                 {
                     ExecutionStatus = status,
+                    Pages = iteration.IsRequestSequence
+                        ? iteration.HttpRequests.Select((request, index) => BuildPage(request, index, q.MetricType)).ToArray()
+                        : null,
+                    Sequence = iteration.IsRequestSequence && _factory.TryGet(iteration.Id, out _)
+                        ? _factory.GetSequence(iteration.Id).GetCumulativeData() : null,
                     TimeStamp = any?.TimeStamp ?? DateTime.UtcNow,
                     RoundName = any?.RoundName ?? string.Empty,
                     IterationId = any?.IterationId ?? iteration.Id,
@@ -127,6 +135,25 @@ namespace LPS.UI.Core.Services
             }
 
             return results;
+        }
+
+        private PageMetricDataDto BuildPage(HttpRequest request, int index, LPSMetricType? metricType)
+        {
+            _store.TryGetLatest(request.Id, out var snapshots);
+            var filtered = snapshots.Where(snapshot => !metricType.HasValue || snapshot.MetricType == metricType.Value).ToArray();
+            return new PageMetricDataDto
+            {
+                PageId = request.Id,
+                PageIndex = index,
+                PageName = string.IsNullOrWhiteSpace(request.Name) ? $"Page {index + 1}" : request.Name,
+                TargetUrl = request.Url.Url,
+                HttpMethod = request.HttpMethod,
+                HttpVersion = request.HttpVersion,
+                ResponseBreakDownMetrics = filtered.OfType<ResponseCodeMetricSnapshot>().FirstOrDefault(),
+                TimeMetrics = filtered.OfType<DurationMetricSnapshot>().FirstOrDefault(),
+                ConnectionMetrics = filtered.OfType<ThroughputMetricSnapshot>().FirstOrDefault(),
+                DataTransmissionMetrics = filtered.OfType<DataTransmissionMetricSnapshot>().FirstOrDefault()
+            };
         }
     
     }

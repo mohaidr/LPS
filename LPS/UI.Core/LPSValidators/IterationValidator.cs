@@ -249,7 +249,23 @@ namespace LPS.UI.Core.LPSValidators
                 .WithMessage("Failure rules must have valid metric expressions (e.g., 'ErrorRate > 0.1', 'TotalTime.P95 > 5000'). Use 'errorStatusCodes' to filter by status codes.");
 
             RuleFor(dto => dto.HttpRequest)
+                .NotNull()
+                .SetValidator(new RequestValidator(new HttpRequestDto()))
+                .When(dto => dto.HttpRequests == null);
+            RuleFor(dto => dto.HttpRequests).NotEmpty().When(dto => dto.HttpRequests != null);
+            RuleForEach(dto => dto.HttpRequests)
+                .NotNull()
                 .SetValidator(new RequestValidator(new HttpRequestDto()));
+            RuleFor(dto => dto.HttpRequests)
+                .Must(requests => requests == null || requests.All(request => request == null ||
+                    LPS.Domain.LPSRequest.LPSHttpRequest.RequestSequenceUrl.IsValidRequestUrl(request.URL)))
+                .WithMessage("Pages must use absolute HTTP(S) URLs, paths beginning with '/', or bindings.");
+            RuleFor(dto => dto.BaseUrl)
+                .Must(url => string.IsNullOrWhiteSpace(url) || url.StartsWith("$") ||
+                    (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+                     (uri.Scheme == "http" || uri.Scheme == "https") &&
+                     string.IsNullOrEmpty(uri.UserInfo) && string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment)))
+                .WithMessage("The base URL must be HTTP(S) without credentials, a query, or a fragment.");
 
         }
 

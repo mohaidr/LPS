@@ -44,6 +44,7 @@ message HostUpdateResponseRequest {
     int32 status_code = 2;
     string status_reason = 3;
     bool is_success = 4;
+    string request_id = 5;
 }
 
 message HostUpdateDurationRequest {

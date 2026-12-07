@@ -10,7 +10,12 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
+using LPS.Infrastructure.GRPCClients;
+using LPS.Infrastructure.GRPCClients.Factory;
+using LPS.Infrastructure.Nodes;
+using LPS.Protos.Shared;
 
 namespace LPS.Infrastructure.Monitoring.MetricsServices
 {
@@ -36,6 +41,9 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
         private readonly IIterationStatusMonitor _iterationStatusMonitor;
         private readonly IPlanExecutionContext _planContext;
         private readonly ICoolingTracker _coolingTracker;
+        private readonly INodeMetadata _nodeMetadata;
+        private readonly IClusterConfiguration _cluster;
+        private readonly ICustomGrpcClientFactory _grpcFactory;
 
         // Track collectors for lifecycle management
         private readonly ConcurrentDictionary<Guid, WindowedIterationMetricsCollector> _windowedCollectors = new();
@@ -53,7 +61,10 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
             ICumulativeMetricsCoordinator cumulativeCoordinator,
             IIterationStatusMonitor iterationStatusMonitor,
             IPlanExecutionContext planContext,
-            ICoolingTracker coolingTracker)
+            ICoolingTracker coolingTracker,
+            INodeMetadata nodeMetadata,
+            IClusterConfiguration cluster,
+            ICustomGrpcClientFactory grpcFactory)
         {
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _op = runtimeOperationIdProvider ?? throw new ArgumentNullException(nameof(runtimeOperationIdProvider));
@@ -67,6 +78,9 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
             _iterationStatusMonitor = iterationStatusMonitor ?? throw new ArgumentNullException(nameof(iterationStatusMonitor));
             _planContext = planContext ?? throw new ArgumentNullException(nameof(planContext));
             _coolingTracker = coolingTracker ?? throw new ArgumentNullException(nameof(coolingTracker));
+            _nodeMetadata = nodeMetadata ?? throw new ArgumentNullException(nameof(nodeMetadata));
+            _cluster = cluster ?? throw new ArgumentNullException(nameof(cluster));
+            _grpcFactory = grpcFactory ?? throw new ArgumentNullException(nameof(grpcFactory));
         }
 
         /// <summary>
@@ -108,7 +122,10 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                     DurationAggregator = windowedDuration,
                     ThroughputAggregator = windowedThroughput,
                     ResponseCodeAggregator = windowedResponseCode,
-                    DataTransmissionAggregator = windowedDataTransmission
+                    DataTransmissionAggregator = windowedDataTransmission,
+                    Pages = _factory.GetPages(httpIteration.Id),
+                    Sequence = httpIteration.IsRequestSequence ? _factory.GetSequence(httpIteration.Id) : null,
+                    AttributionGate = httpIteration.IsRequestSequence ? _factory.GetAttributionGate(httpIteration.Id) : null
                 };
 
                 // Create cumulative collector and wire up aggregators (similar to windowed pattern)
@@ -118,7 +135,10 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                     ThroughputAggregator = cumulativeThroughput,
                     DurationAggregator = cumulativeDuration,
                     ResponseCodeAggregator = cumulativeResponseCode,
-                    DataTransmissionAggregator = cumulativeDataTransmission
+                    DataTransmissionAggregator = cumulativeDataTransmission,
+                    Pages = _factory.GetPages(httpIteration.Id),
+                    Sequence = httpIteration.IsRequestSequence ? _factory.GetSequence(httpIteration.Id) : null,
+                    AttributionGate = httpIteration.IsRequestSequence ? _factory.GetAttributionGate(httpIteration.Id) : null
                 };
 
                 // Store collectors for lifecycle management
@@ -131,6 +151,32 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
             {
                 await _logger.LogAsync(_op.OperationId, $"Failed to register iteration.\nRound: {roundName}\nIteration: {httpIteration.Name}\nException: {ex.Message} {ex.InnerException?.Message}", LPSLoggingLevel.Error);
                 throw;
+            }
+        }
+
+        public ValueTask RecordSequenceStartedAsync(HttpIteration iteration, CancellationToken token) =>
+            RecordSequenceAsync(iteration, true, 0, false, token);
+
+        public ValueTask RecordSequenceFinishedAsync(HttpIteration iteration, double elapsedMs, bool completed, CancellationToken token) =>
+            RecordSequenceAsync(iteration, false, elapsedMs, completed, token);
+
+        private async ValueTask RecordSequenceAsync(HttpIteration iteration, bool started, double elapsedMs, bool completed, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!iteration.IsRequestSequence)
+                throw new InvalidOperationException("Sequence telemetry requires an ordered request sequence.");
+            var sequence = _factory.GetSequence(iteration.Id);
+            if (started) sequence.RecordStarted();
+            else sequence.RecordFinished(elapsedMs, completed);
+
+            if (_nodeMetadata.NodeType != Nodes.NodeType.Master)
+            {
+                var client = _grpcFactory.GetClient<GrpcMetricsClient>(_cluster.MasterNodeIP);
+                await client.UpdateSequenceMetricsAsync(new UpdateSequenceMetricsRequest
+                {
+                    RequestId = iteration.HttpRequests[0].Id.ToString(),
+                    Started = started, ElapsedMs = elapsedMs, Completed = completed
+                }, cancellationToken: token);
             }
         }
 

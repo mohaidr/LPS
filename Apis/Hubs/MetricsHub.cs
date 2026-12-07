@@ -4,8 +4,8 @@ using System.Threading.Tasks;
 namespace Apis.Hubs
 {
     /// <summary>
-    /// SignalR hub for pushing windowed metrics to connected dashboard clients.
-    /// Clients join a group based on their iterationId to receive targeted updates.
+    /// SignalR hub for iteration metrics, including ordered page snapshots and sequence totals.
+    /// A subscription to an iteration includes its pages; pages are not independent iterations.
     /// </summary>
     public class MetricsHub : Hub
     {

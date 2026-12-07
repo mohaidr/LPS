@@ -17,6 +17,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         [JsonIgnore]
         public Guid IterationId { get; protected set; }
         [JsonIgnore]
+        public Guid? PageId { get; internal set; }
+        [JsonIgnore]
         public string IterationName { get; protected set; }
         [JsonIgnore]
         public string URL { get; protected set; }

@@ -122,7 +122,7 @@ namespace LPS.Infrastructure.FailureEvaluator
             try
             {
                 var fqdn = _discoveryService
-                    .Discover(itr => itr.IterationId == iteration.Id)
+                    .Discover(itr => itr.IterationId == iteration.Id && itr.RequestId == iteration.HttpRequest?.Id)
                     .FirstOrDefault()?.FullyQualifiedName;
 
                 if (fqdn == null)
@@ -202,7 +202,7 @@ namespace LPS.Infrastructure.FailureEvaluator
             try
             {
                 var fqdn = _discoveryService
-                    .Discover(itr => itr.IterationId == iteration.Id)
+                    .Discover(itr => itr.IterationId == iteration.Id && itr.RequestId == iteration.HttpRequest?.Id)
                     .FirstOrDefault()?.FullyQualifiedName;
 
                 if (fqdn == null)

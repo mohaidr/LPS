@@ -184,6 +184,15 @@ namespace LPS.Domain
 
                 await LogRequestDetailsAsync(token);
 
+                if (IsRequestSequence)
+                {
+                    var count = await new OrderedRequestMode(this, httpRequestExecuteCommand, _iterationStatusMonitor, _lpsMonitoringEnroller).ExecuteAsync(token);
+                    await _logger.LogAsync(_runtimeOperationIdProvider.OperationId,
+                        $"Client {command.HttpClientService.SessionId} completed {count} ordered request sequence(s) in iteration '{Name}'.",
+                        LPSLoggingLevel.Verbose, token);
+                    return;
+                }
+
                 IIterationModeService iterationModeService;
                 IBatchProcessor<HttpRequest.ExecuteCommand, HttpRequest> batchProcessor;
 

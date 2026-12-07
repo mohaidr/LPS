@@ -71,7 +71,7 @@ namespace LPS.Infrastructure.Monitoring.TerminationServices
                     return true;
 
                 var fqdn = _discoveryService
-                    .Discover(r => r.IterationId == httpIteration.Id)
+                    .Discover(r => r.IterationId == httpIteration.Id && r.RequestId == httpIteration.HttpRequest?.Id)
                     .FirstOrDefault()?.FullyQualifiedName;
 
                 if (_nodeMetadata.NodeType == Nodes.NodeType.Worker)

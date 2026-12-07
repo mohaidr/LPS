@@ -32,6 +32,7 @@ using LPS.Infrastructure.LPSClients.HeaderServices;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.Infrastructure.Caching;
 using LPS.Infrastructure.Common;
+using LPS.Domain.LPSRequest.LPSHttpRequest;
 using DomainHttpRequest = LPS.Domain.HttpRequest;
 
 namespace LPS.UnitTest;
@@ -81,17 +82,68 @@ public class WorkspaceServiceTests : IDisposable
         return new WorkspaceRequestService(client, settings.Object);
     }
 
-    private static async Task<HttpRequestMessage> BuildEngineMessage(HttpRequestDto request, IPlaceholderResolverService resolver)
+    private static DomainHttpRequest MapEngineRequest(HttpRequestDto request, IPlaceholderResolverService resolver, RequestSequenceUrl? sequenceUrl = null)
     {
         var mapper = new global::AutoMapper.MapperConfiguration(configuration => configuration.AddProfile(
             new global::LPS.AutoMapper.DtoToCommandProfile(resolver, "session")), NullLoggerFactory.Instance).CreateMapper();
+        var command = mapper.Map<DomainHttpRequest.SetupCommand>(request, options =>
+        {
+            if (sequenceUrl != null) options.Items[nameof(DomainHttpRequest.SetupCommand.SequenceUrl)] = sequenceUrl;
+        });
+        command.SequenceUrl = sequenceUrl;
+        var entity = new DomainHttpRequest(command, Mock.Of<LPS.Domain.Common.Interfaces.ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+        Assert.True(entity.IsValid);
+        return entity;
+    }
+
+    private static Task<HttpRequestMessage> BuildEngineMessage(HttpRequestDto request, IPlaceholderResolverService resolver) =>
+        BuildEngineMessage(MapEngineRequest(request, resolver), resolver);
+
+    private static async Task<HttpRequestMessage> BuildEngineMessage(DomainHttpRequest entity, IPlaceholderResolverService resolver)
+    {
         var logger = Mock.Of<LPS.Domain.Common.Interfaces.ILogger>();
         var operationId = Mock.Of<IRuntimeOperationIdProvider>();
-        var entity = new DomainHttpRequest(mapper.Map<DomainHttpRequest.SetupCommand>(request), logger, operationId);
-        Assert.True(entity.IsValid);
         var headers = new HttpHeadersService(HttpClientConfiguration.GetDefaultInstance(), resolver);
         var messages = new MessageService(headers, logger, operationId, Mock.Of<ICacheService<long>>(), resolver);
         return (await messages.BuildAsync(entity, "session")).HttpRequestMessage;
+    }
+
+    [Theory]
+    [InlineData("${BaseUrl}", "/cart/${item}?token=${token}", "https://api.example.test/api/cart/${item}?token=${token}")]
+    [InlineData("https://old.example.test", "${scheme}://${host}/cart/${item}?token=${token}", "https://api.example.test/cart/${item}?token=${token}")]
+    public async Task OrderedPages_MappingResolvesKnownHostsButKeepsPathAndQueryBindingsLive(string baseUrl, string path, string expectedMappedUrl)
+    {
+        var values = new Dictionary<string, string>
+        {
+            ["${BaseUrl}"] = "https://api.example.test/api", ["${scheme}"] = "https", ["${host}"] = "api.example.test",
+            ["${item}"] = "before", ["${token}"] = "before"
+        };
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string input, string sessionId, CancellationToken token) =>
+                values.Aggregate(input, (current, pair) => current?.Replace(pair.Key, pair.Value)!));
+        var entity = MapEngineRequest(new HttpRequestDto { URL = path, HttpMethod = "GET" }, resolver.Object, new RequestSequenceUrl(baseUrl, path));
+        Assert.Equal("api.example.test", entity.Url.HostName);
+        Assert.Equal(expectedMappedUrl, entity.Url.Url);
+        values["${item}"] = "after";
+        values["${token}"] = "after";
+        using var message = await BuildEngineMessage(entity, resolver.Object);
+        Assert.Equal(expectedMappedUrl.Replace("${item}", "after").Replace("${token}", "after"), message.RequestUri!.AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task OrderedPages_MappingPreservesAnUnavailableCapturedUrlUntilSend()
+    {
+        string? capturedUrl = null;
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string input, string sessionId, CancellationToken token) =>
+                capturedUrl == null ? input : input?.Replace("${NextUrl}", capturedUrl)!);
+        var entity = MapEngineRequest(new HttpRequestDto { URL = "${NextUrl}", HttpMethod = "GET" }, resolver.Object,
+            new RequestSequenceUrl("https://original.example.test", "${NextUrl}"));
+        capturedUrl = "https://captured.example.test/cart";
+        using var message = await BuildEngineMessage(entity, resolver.Object);
+        Assert.Equal(capturedUrl, message.RequestUri!.AbsoluteUri);
     }
 
     [Fact]
@@ -1294,6 +1346,107 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(42, snapshot.GetProperty("Duration").GetProperty("TotalTime").GetProperty("P95").GetInt32());
         var restored = await new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance).GetAsync(id, CancellationToken.None);
         Assert.Equal(snapshot.GetRawText(), Assert.Single(restored.Metrics).Snapshot.GetRawText());
+    }
+
+    [Fact]
+    public async Task OrderedPages_SaveReloadAndDeepCopyPreservePathsAndIndependentSettings()
+    {
+        var plan = CreatePlan();
+        var iteration = plan.Rounds[0].Iterations[0];
+        iteration.HttpRequest = null;
+        iteration.BaseUrl = "https://example.com/api";
+        iteration.HttpRequests = new List<HttpRequestDto>
+        {
+            new() { Name = "Login", URL = "/login", HttpMethod = "POST", Capture = new() { To = "Login", As = "Json" } },
+            new() { Name = "Cart", URL = "/cart", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" } }
+        };
+        var service = new WorkspacePlanService(Options);
+
+        var saved = await service.SaveAsync(null, plan, CancellationToken.None);
+        var reloaded = await service.GetAsync(saved.Id, CancellationToken.None);
+        var result = reloaded.Plan.Rounds[0].Iterations[0];
+        Assert.Null(result.HttpRequest);
+        Assert.Equal(new[] { "/login", "/cart" }, result.HttpRequests!.Select(request => request.URL));
+        result.DeepCopy(out var copy);
+        copy.HttpRequests![1].HttpHeaders["Authorization"] = "changed";
+        Assert.Equal("Bearer ${Login.Body.token}", result.HttpRequests[1].HttpHeaders["Authorization"]);
+        Assert.Equal("https://example.com/api/login",
+            LPS.UI.Core.BuildServices.LPSIteration.IterationRequests.Resolve(result, null)[0].URL);
+    }
+
+    [Theory]
+    [InlineData("//other.example.com/cart")]
+    [InlineData("ftp://other.example.com/cart")]
+    [InlineData("/cart\\other")]
+    [InlineData("")]
+    public async Task OrderedPages_SaveRejectsInvalidPageUrls(string path)
+    {
+        var plan = CreatePlan();
+        var iteration = plan.Rounds[0].Iterations[0];
+        iteration.BaseUrl = "https://example.com";
+        iteration.HttpRequest = null;
+        iteration.HttpRequests = new() { new() { URL = path, HttpMethod = "GET" } };
+        await Assert.ThrowsAsync<ValidationException>(() => new WorkspacePlanService(Options).SaveAsync(null, plan, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(null, null, "https://first.example/login", "https://first.example/login")]
+    [InlineData("https://first.example/api", "https://round.example/v1", "/login", "https://first.example/api/login")]
+    [InlineData("", "https://round.example/v1", "/login", "https://round.example/v1/login")]
+    public async Task OrderedPages_SaveAndResolvePreserveAbsoluteOverridesAndRoundCompatibility(
+        string? baseUrl, string? roundBaseUrl, string firstUrl, string expectedFirst)
+    {
+        var plan = CreatePlan();
+        plan.Rounds[0].BaseUrl = roundBaseUrl;
+        var iteration = plan.Rounds[0].Iterations[0];
+        iteration.BaseUrl = baseUrl;
+        iteration.HttpRequest = null;
+        iteration.HttpRequests = new()
+        {
+            new() { Name = "Login", URL = firstUrl, HttpMethod = "GET" },
+            new() { Name = "Cart", URL = "https://other.example/cart?item=1", HttpMethod = "GET" }
+        };
+        var service = new WorkspacePlanService(Options);
+        var saved = await service.SaveAsync(null, plan, CancellationToken.None);
+        var restored = await service.GetAsync(saved.Id, CancellationToken.None);
+        Assert.Equal(roundBaseUrl, restored.Plan.Rounds[0].BaseUrl);
+        var requests = LPS.UI.Core.BuildServices.LPSIteration.IterationRequests.Resolve(
+            restored.Plan.Rounds[0].Iterations[0], restored.Plan.Rounds[0].BaseUrl);
+        Assert.Equal(new[] { expectedFirst, "https://other.example/cart?item=1" }, requests.Select(request => request.URL));
+        Assert.Equal(firstUrl, restored.Plan.Rounds[0].Iterations[0].HttpRequests![0].URL);
+    }
+
+    [Fact]
+    public async Task OrderedPages_PreviewUsesCapturedResponsesAndDoesNotMutateDraft()
+    {
+        var requests = new List<HttpRequestDto>();
+        var sender = new Mock<IWorkspaceRequestService>();
+        sender.Setup(service => service.SendAsync(It.IsAny<HttpRequestDto>(), It.IsAny<CancellationToken>()))
+            .Returns<HttpRequestDto, CancellationToken>((request, token) =>
+            {
+                requests.Add(request);
+                return Task.FromResult(new WorkspaceRequestResult(200, "OK", "1.1",
+                    new Dictionary<string, string[]> { ["Content-Type"] = new[] { "application/json" } },
+                    "{\"token\":\"captured-token\",\"next\":\"https://receipts.example/receipt\"}", "text", 67, false, 1));
+            });
+        var iteration = new HttpIterationDto
+        {
+            Name = "Sequence", HttpRequest = null, BaseUrl = "https://example.com",
+            HttpRequests = new()
+            {
+                new() { URL = "/login", HttpMethod = "POST", HttpVersion = "1.1", Capture = new() { To = "Login", As = "Json" } },
+                new() { URL = "https://shop.example/cart", HttpMethod = "GET", HttpVersion = "1.1", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" }, Capture = new() { To = "Cart", As = "Json" } },
+                new() { URL = "${Cart.Body.next}", HttpMethod = "GET", HttpVersion = "1.1" }
+            }
+        };
+        var service = new WorkspaceSequenceRequestService(sender.Object, NullLogger<WorkspaceSequenceRequestService>.Instance);
+
+        var results = await service.SendAsync(iteration, CancellationToken.None);
+
+        Assert.Equal(3, results.Count);
+        Assert.Equal(new[] { "https://example.com/login", "https://shop.example/cart", "https://receipts.example/receipt" }, requests.Select(request => request.URL));
+        Assert.Equal("Bearer captured-token", requests[1].HttpHeaders["Authorization"]);
+        Assert.Equal("Bearer ${Login.Body.token}", iteration.HttpRequests[1].HttpHeaders["Authorization"]);
     }
 
     private static PlanDto CreatePlan() => new()

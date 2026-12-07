@@ -385,7 +385,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                 if (round.Iterations is null)
                     continue;
                 foreach (var iteration in round.Iterations)
-                    index[RequestKey(iteration)] = iteration;
+                    if (iteration.HttpRequests == null)
+                        index[RequestKey(iteration)] = iteration;
             }
 
             var targetRound = plan.Rounds

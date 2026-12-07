@@ -41,18 +41,18 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             IRuntimeOperationIdProvider runtimeOperationIdProvider,
             IMetricsVariableService metricsVariableService // NEW
         , ILiveMetricDataStore metricDataStore,
-            LiveMetricsPublishingOptions publishingOptions) : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore)
+            LiveMetricsPublishingOptions publishingOptions, HttpRequest pageRequest = null) : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore, pageRequest)
         {
             _httpIteration = httpIteration ?? throw new ArgumentNullException(nameof(httpIteration));
-            _eventSource = ResponseMetricEventSource.GetInstance(_httpIteration);
+            _eventSource = IsPage ? null : ResponseMetricEventSource.GetInstance(_httpIteration);
             _roundName = roundName ?? throw new ArgumentNullException(nameof(roundName));
             _snapshot = new ResponseCodeMetricSnapshot(
                 roundName,
                 _httpIteration.Id,
                 _httpIteration.Name,
-                _httpIteration.HttpRequest.HttpMethod,
-                _httpIteration.HttpRequest.Url.Url,
-                _httpIteration.HttpRequest.HttpVersion);
+                MetricRequest.HttpMethod,
+                MetricRequest.Url.Url,
+                MetricRequest.HttpVersion);
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _runtimeOperationIdProvider = runtimeOperationIdProvider ?? throw new ArgumentNullException(nameof(runtimeOperationIdProvider));
             _metricsVariableService = metricsVariableService ?? throw new ArgumentNullException(nameof(metricsVariableService));
@@ -77,7 +77,7 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             {
                 EnsureStarted();
                 _snapshot.Update(response);
-                _eventSource.WriteResponseBreakDownMetrics(response.StatusCode);
+                _eventSource?.WriteResponseBreakDownMetrics(response.StatusCode);
             }
             finally
             {
@@ -164,14 +164,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         #nullable restore
 
         // NEW: serialize and publish the dimension set to the variable system
-        private async Task PushMetricAsync(ResponseCodeMetricSnapshot snapshot, CancellationToken token)
-        {
-            var json = JsonSerializer.Serialize(snapshot, MetricJsonSerializerOptions);
-
-            await _metricsVariableService.PutMetricAsync(_roundName, _httpIteration.Name, MetricName, json, token);
-
-            await _metricDataStore.PushAsync(_httpIteration, snapshot, token);
-        }
+        private Task PushMetricAsync(ResponseCodeMetricSnapshot snapshot, CancellationToken token) =>
+            PublishAsync(snapshot, _metricsVariableService, _roundName, MetricName, token);
 
         // Publishes the current response-code counts to the store on demand, so a final reconcile reads them.
         public async Task FlushAsync(CancellationToken token)

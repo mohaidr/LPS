@@ -54,8 +54,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 // instead of racing the iterations' own async reconcile.
                 if (status == HostExecutionStatus.Completed && !_finalReconcileDone)
                 {
-                    _finalReconcileDone = true;
                     await ReconcileIterationsAsync().ConfigureAwait(false);
+                    _finalReconcileDone = true;
                 }
 
                 if (_disposed) return;
@@ -79,14 +79,13 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             foreach (var iterationId in _executionStatus.GetIterationIds(_aggregator.HostKey))
             {
                 if (!_metricAggregatorFactory.TryGet(iterationId, out var aggregators)) continue;
-                try
-                {
-                    if (aggregators.OfType<ResponseCodeMetricAggregator>().FirstOrDefault() is { } rc)
-                        await rc.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                    if (aggregators.OfType<ThroughputMetricAggregator>().FirstOrDefault() is { } tp)
-                        await tp.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-                catch { /* best-effort reconcile */ }
+                if (aggregators.OfType<ResponseCodeMetricAggregator>().FirstOrDefault() is { } rc)
+                    await rc.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                if (aggregators.OfType<ThroughputMetricAggregator>().FirstOrDefault() is { } tp)
+                    await tp.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
+                var metricIds = _executionStatus.GetMetricIds(_aggregator.HostKey);
+                foreach (var page in _metricAggregatorFactory.GetPages(iterationId).Where(page => metricIds.Contains(page.Request.Id)))
+                    await page.ReconcileAsync(CancellationToken.None).ConfigureAwait(false);
             }
         }
 
@@ -175,8 +174,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         }
     }
 
-    // Folds the rule-based success/failure totals of a host's iterations from the live store,
-    // so host metrics reflect the sum of iteration results instead of classifying responses themselves.
+    // Factories without response classification fold only their host's metric scopes.
     internal static class HostThroughputRollup
     {
         public static HostFailureCounts Fold(
@@ -189,9 +187,9 @@ namespace LPS.Infrastructure.Monitoring.Hosts
 
             long successful = 0;
             long failed = 0;
-            foreach (var iterationId in tracker.GetIterationIds(hostKey))
+            foreach (var metricId in tracker.GetMetricIds(hostKey))
             {
-                if (store.TryGetLatest<ThroughputMetricSnapshot>(iterationId, LPSMetricType.Throughput, out var snapshot)
+                if (store.TryGetLatest<ThroughputMetricSnapshot>(metricId, LPSMetricType.Throughput, out var snapshot)
                     && snapshot is not null)
                 {
                     successful += snapshot.SuccessfulRequestCount;

@@ -231,7 +231,8 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
     private static async Task CaptureOutputAsync(StreamReader source, string path, PlanDto plan)
     {
         var secrets = plan.Rounds.SelectMany(round => round.Iterations).Concat(plan.Iterations)
-            .SelectMany(iteration => iteration.HttpRequest.HttpHeaders ?? new Dictionary<string, string>())
+            .SelectMany(iteration => iteration.Requests)
+            .SelectMany(request => request.HttpHeaders ?? new Dictionary<string, string>())
             .Where(header => new[] { "authorization", "cookie", "key", "token", "secret" }
                 .Any(word => header.Key.Contains(word, StringComparison.OrdinalIgnoreCase)))
             .Select(header => header.Value).Where(value => !string.IsNullOrEmpty(value)).Distinct().ToArray();

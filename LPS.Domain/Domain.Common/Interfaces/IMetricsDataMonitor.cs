@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System.Threading;
+using System.Threading.Tasks;
 
 namespace LPS.Domain.Common.Interfaces
 {
@@ -13,5 +14,8 @@ namespace LPS.Domain.Common.Interfaces
         /// The collectors are created and automatically start listening to coordinator events.
         /// </summary>
         ValueTask<bool> TryRegisterAsync(string roundName, HttpIteration lpsHttpIteration);
+
+        ValueTask RecordSequenceStartedAsync(HttpIteration iteration, CancellationToken token);
+        ValueTask RecordSequenceFinishedAsync(HttpIteration iteration, double elapsedMs, bool completed, CancellationToken token);
     }
 }

@@ -39,7 +39,9 @@ namespace LPS.Domain
                 ValidationErrors = new Dictionary<string, List<string>>();
             }
             public Guid? Id { get; set; }
+            public string? Name { get; set; }
             public URL Url { get; set; }
+            public RequestSequenceUrl? SequenceUrl { get; set; }
             public string HttpMethod { get; set; }
             public string HttpVersion { get; set; }
             public string SkipIf { get; set; }
@@ -65,7 +67,9 @@ namespace LPS.Domain
             public void Copy(SetupCommand targetCommand)
             {
                 targetCommand.Id = this.Id;
+                targetCommand.Name = this.Name;
                 targetCommand.Url = this.Url;
+                targetCommand.SequenceUrl = this.SequenceUrl;
                 targetCommand.HttpMethod = this.HttpMethod;
                 targetCommand.HttpVersion = this.HttpVersion;
                 targetCommand.SkipIf = this.SkipIf;
@@ -118,6 +122,7 @@ namespace LPS.Domain
             if (command.IsValid && requestSetUpCommand.IsValid)
             {
                 this.HttpMethod = command.HttpMethod;
+                this.Name = command.Name;
                 this.HttpVersion = command.HttpVersion;
                 this.SkipIf = command.SkipIf;
                 this.Before = command.Before ?? new List<string>();
@@ -138,6 +143,7 @@ namespace LPS.Domain
                         MaxDelayInMs = command.Retry.MaxDelayInMs
                     };
                 this.Url = new URL(command.Url.Url);
+                this.SequenceUrl = command.SequenceUrl;
                 if (command.Payload?.Type == Payload.PayloadType.Raw)
                 {
                     this.Payload = Payload.CreateRaw(command.Payload.RawValue);
@@ -180,6 +186,9 @@ namespace LPS.Domain
             if (this.IsValid)
             {
                 clone.Id = this.Id;
+                clone.Name = this.Name;
+                clone.CaptureEveryResponse = this.CaptureEveryResponse;
+                clone.SequenceUrl = this.SequenceUrl;
                 clone.HttpMethod = this.HttpMethod;
                 clone.HttpVersion = this.HttpVersion;
                 clone.SkipIf = this.SkipIf;

@@ -34,6 +34,7 @@ namespace LPS.UnitTest
                 });
             var hub = new Mock<IHubContext<MetricsHub>>();
             hub.Setup(context => context.Clients.Group(It.IsAny<string>())).Returns(client.Object);
+            hub.Setup(context => context.Clients.Groups(It.IsAny<IReadOnlyList<string>>())).Returns(client.Object);
             var services = new ServiceCollection();
             services.AddLogging();
             new LPS.Apis.Startup().ConfigureServices(services);
@@ -75,6 +76,8 @@ namespace LPS.UnitTest
                 release.TrySetResult();
                 await completion.WaitAsync(TimeSpan.FromSeconds(3));
                 client.Verify(proxy => proxy.SendCoreAsync(eventName, It.IsAny<object[]>(), CancellationToken.None), Times.AtLeastOnce);
+                if (dispatcher is CumulativeMetricsDispatcher or WindowedMetricsDispatcher)
+                    client.Verify(proxy => proxy.SendCoreAsync(eventName, It.IsAny<object[]>(), CancellationToken.None), Times.Once);
             }
             finally
             {

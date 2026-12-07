@@ -60,9 +60,13 @@ namespace LPS.Domain
 
         public int LastSequenceId { get; protected set; }
 
+        public string? Name { get; private set; }
+
         public string HttpMethod { get; protected set; }
 
         public URL Url { get; protected set; }
+
+        public RequestSequenceUrl? SequenceUrl { get; private set; }
 
         public Payload? Payload { get; protected set; }
 
@@ -89,6 +93,7 @@ namespace LPS.Domain
         public string? ClientCertificatePassword { get; protected set; }
 
         public CaptureHandler? Capture { get; protected set; }
+        public bool CaptureEveryResponse { get; internal set; }
         //TODO: ReadHandler To Be Implemented 
     }
 }

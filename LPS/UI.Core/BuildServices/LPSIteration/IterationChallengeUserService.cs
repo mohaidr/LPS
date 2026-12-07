@@ -87,9 +87,12 @@ namespace LPS.UI.Core.Build.Services
 
                 break;
             }
-            RequestValidator validator = new(_iterationDto.HttpRequest);
-            RequestChallengeUserService requestChallengeUserService = new(SkipOptionalFields, _iterationDto.HttpRequest, _baseUrl, validator);
-            requestChallengeUserService.Challenge();
+            foreach (var request in _iterationDto.Requests)
+            {
+                RequestValidator validator = new(request);
+                RequestChallengeUserService requestChallengeUserService = new(SkipOptionalFields, request, _iterationDto.BaseUrl ?? _baseUrl, validator);
+                requestChallengeUserService.Challenge();
+            }
         }
 
         public void ForceOptionalFields()

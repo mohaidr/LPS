@@ -68,7 +68,7 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
                     // Calculate the headers size (both response and content headers)
                     transferredSize += CalculateHeadersSize(responseMessage);
                     string cacheKey = $"{CachePrefixes.Content}{httpRequest.Id}-{sessionId}";
-                    string content = await _memoryCacheService.GetItemAsync(cacheKey);
+                    string content = httpRequest.CaptureEveryResponse ? null : await _memoryCacheService.GetItemAsync(cacheKey);
 
                     using Stream contentStream = await responseMessage.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
                     MemoryStream memoryStream = null;
@@ -141,6 +141,10 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
                         }
                     }
 
+                }
+                else if (httpRequest.CaptureEveryResponse && cacheResponse)
+                {
+                    await _memoryCacheService.SetItemAsync($"{CachePrefixes.Content}{httpRequest.Id}-{sessionId}", string.Empty);
                 }
 
                 return (new HttpResponse.SetupCommand

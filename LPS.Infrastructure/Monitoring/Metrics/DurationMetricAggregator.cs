@@ -51,8 +51,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             IRuntimeOperationIdProvider runtimeOperationIdProvider,
             IMetricsVariableService metricsVariableService,
             ILiveMetricDataStore metricDataStore,
-            LiveMetricsPublishingOptions publishingOptions) // NEW
-            : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore)
+            LiveMetricsPublishingOptions publishingOptions, HttpRequest pageRequest = null)
+            : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore, pageRequest)
         {
             _httpIteration = httpIteration ?? throw new ArgumentNullException(nameof(httpIteration));
             _roundName = roundName ?? throw new ArgumentNullException(nameof(roundName));
@@ -61,14 +61,14 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             _metricsVariableService = metricsVariableService ?? throw new ArgumentNullException(nameof(metricsVariableService));
             ArgumentNullException.ThrowIfNull(publishingOptions);
             _publishIntervalMs = publishingOptions.PublishIntervalMs;
-            _eventSource = ResponseMetricEventSource.GetInstance(_httpIteration);
+            _eventSource = IsPage ? null : ResponseMetricEventSource.GetInstance(_httpIteration);
             _snapshot = new DurationMetricSnapshot(
                 roundName,
                 _httpIteration.Id,
                 httpIteration.Name,
-                httpIteration.HttpRequest.HttpMethod,
-                httpIteration.HttpRequest.Url.Url,
-                httpIteration.HttpRequest.HttpVersion, _logger);
+                MetricRequest.HttpMethod,
+                MetricRequest.Url.Url,
+                MetricRequest.HttpVersion, _logger);
             PushMetricAsync(_snapshot.CreateCopy(), default).Wait();
 
         }
@@ -84,7 +84,7 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             {
                 EnsureStarted();
                 await _snapshot.UpdateAsync(DurationMetricType.TotalTime, totalTime, token);
-                _eventSource.WriteTimeMetrics(totalTime);
+                _eventSource?.WriteTimeMetrics(totalTime);
             }
             finally
             {
@@ -145,7 +145,7 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             {
                 EnsureStarted();
                 await _snapshot.UpdateAsync(DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, token);
-                _eventSource.WriteTimeMetrics(tcpHandshakeTime);
+                _eventSource?.WriteTimeMetrics(tcpHandshakeTime);
             }
             finally
             {
@@ -325,8 +325,10 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         }
         #nullable restore
 
-        private static CumulativeTimingMetric MapTimingMetric(DurationMetricSnapshot.LatencyMetric metric)
+        private CumulativeTimingMetric MapTimingMetric(DurationMetricSnapshot.LatencyMetric metric)
         {
+            if (IsPage && metric.SampleCount == 0)
+                return null;
             return new CumulativeTimingMetric
             {
                 Sum = metric.Sum,
@@ -340,14 +342,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             };
         }
 
-        private async Task PushMetricAsync(DurationMetricSnapshot snapshot, CancellationToken token)
-        {
-            var json = JsonSerializer.Serialize(snapshot, MetricJsonSerializerOptions);
-
-            await _metricsVariableService.PutMetricAsync(_roundName, _httpIteration.Name, MetricName, json, token);
-
-            await _metricDataStore.PushAsync(_httpIteration, snapshot, token);
-        }
+        private Task PushMetricAsync(DurationMetricSnapshot snapshot, CancellationToken token) =>
+            PublishAsync(snapshot, _metricsVariableService, _roundName, MetricName, token);
 
         public void Dispose()
         {
@@ -473,6 +469,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         {
             private readonly LongHistogram _histogram = new(1, 1000000, 3);  // Each instance has its own
             private long _count;
+            [JsonIgnore]
+            public long SampleCount => _count;
 
             public double Sum { get; private set; }
             public double Average { get; private set; }

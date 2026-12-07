@@ -42,14 +42,17 @@ namespace LPS.UI.Core.Services
                 _entityRepositoryService.Add(round);
                 foreach (var iteration in round.GetReadOnlyIterations())
                 {
-                    if (iteration is HttpIteration)
+                    if (iteration is HttpIteration httpIteration)
                     {
-                        _entityRepositoryService.Add((HttpIteration)iteration);
+                        _entityRepositoryService.Add(httpIteration);
 
-                        if (((HttpIteration)iteration).HttpRequest != null)
+                        for (var index = 0; index < httpIteration.HttpRequests.Count; index++)
                         {
-                            var fqdn = $"plan/{plan.Name}/round/{round.Name}/Iteration/{iteration.Name}";
-                            _entityDiscoveryService.AddEntityDiscoveryRecord(fqdn, round.Id, iteration.Id, ((HttpIteration)iteration).HttpRequest.Id, _nodeRegistry.GetLocalNode()); // register locally
+                            var httpRequest = httpIteration.HttpRequests[index];
+                            _entityRepositoryService.Add(httpRequest);
+                            var fqdn = $"plan/{plan.Name}/round/{round.Name}/Iteration/{iteration.Name}" +
+                                (httpIteration.IsRequestSequence && index > 0 ? $"/page/{index}" : string.Empty);
+                            _entityDiscoveryService.AddEntityDiscoveryRecord(fqdn, round.Id, iteration.Id, httpRequest.Id, _nodeRegistry.GetLocalNode());
                             if (_nodeMetaData.NodeType != Infrastructure.Nodes.NodeType.Master)
                             {
                                 var request = new Protos.Shared.EntityDiscoveryRecord
@@ -57,7 +60,7 @@ namespace LPS.UI.Core.Services
                                     FullyQualifiedName = fqdn,
                                     RoundId = round.Id.ToString(),
                                     IterationId = iteration.Id.ToString(),
-                                    RequestId = ((HttpIteration)iteration).HttpRequest.Id.ToString(),
+                                    RequestId = httpRequest.Id.ToString(),
                                     Node = new Protos.Shared.Node
                                     {
                                         Name = _nodeMetaData.NodeName,

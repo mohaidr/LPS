@@ -18,8 +18,11 @@ namespace LPS.UnitTest
 {
     public class ResponseProcessingServiceTests
     {
-        [Fact]
-        public async Task ProcessResponseAsync_IsolatesCapturedContentBySession()
+        [Theory]
+        [InlineData(false, HttpStatusCode.OK)]
+        [InlineData(true, HttpStatusCode.OK)]
+        [InlineData(true, HttpStatusCode.NoContent)]
+        public async Task ProcessResponseAsync_IsolatesSessionsAndRefreshesOrderedCaptures(bool sequence, HttpStatusCode secondStatus)
         {
             var requestId = Guid.NewGuid();
             var logger = new Mock<ILogger>();
@@ -33,6 +36,14 @@ namespace LPS.UnitTest
                 HttpMethod = "POST",
                 IsValid = true
             }, logger.Object, operationIdProvider.Object);
+            if (sequence)
+            {
+                var iteration = new HttpIteration(new HttpIteration.SetupCommand
+                {
+                    Name = "Sequence", Mode = LPS.Domain.Domain.Common.Enums.IterationMode.R, RequestCount = 1
+                }, Mock.Of<LPS.Domain.Domain.Common.Interfaces.IExpressionEvaluator>(), logger.Object, operationIdProvider.Object);
+                iteration.SetHttpRequests(new[] { request }, "https://example.com");
+            }
 
             using var memoryCache = new MemoryCache(new MemoryCacheOptions { SizeLimit = 100 });
             var cache = new MemoryCacheService<string>(memoryCache);
@@ -56,18 +67,20 @@ namespace LPS.UnitTest
 
             using var firstResponse = CreateJsonResponse("{\"id\":\"cart-1\"}");
             using var secondResponse = CreateJsonResponse("{\"id\":\"cart-2\"}");
+            secondResponse.StatusCode = secondStatus;
 
             var firstResult = await service.ProcessResponseAsync(firstResponse, request, true, "session-1", hostKey, CancellationToken.None);
-            var secondResult = await service.ProcessResponseAsync(secondResponse, request, true, "session-2", hostKey, CancellationToken.None);
+            var firstContent = await cache.GetItemAsync($"{CachePrefixes.Content}{request.Id}-session-1");
+            var secondSession = sequence ? "session-1" : "session-2";
+            var secondResult = await service.ProcessResponseAsync(secondResponse, request, true, secondSession, hostKey, CancellationToken.None);
 
             Assert.Equal(HttpStatusCode.OK, firstResult.command.StatusCode);
-            Assert.Equal(HttpStatusCode.OK, secondResult.command.StatusCode);
+            Assert.Equal(secondStatus, secondResult.command.StatusCode);
 
-            var firstContent = await cache.GetItemAsync($"{CachePrefixes.Content}{request.Id}-session-1");
-            var secondContent = await cache.GetItemAsync($"{CachePrefixes.Content}{request.Id}-session-2");
+            var secondContent = await cache.GetItemAsync($"{CachePrefixes.Content}{request.Id}-{secondSession}");
 
             Assert.Equal("{\"id\":\"cart-1\"}", firstContent);
-            Assert.Equal("{\"id\":\"cart-2\"}", secondContent);
+            Assert.Equal(secondStatus == HttpStatusCode.NoContent ? "" : "{\"id\":\"cart-2\"}", secondContent);
         }
 
         private static HttpResponseMessage CreateJsonResponse(string content)

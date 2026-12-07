@@ -77,7 +77,8 @@ namespace LPS.Infrastructure.Monitoring.Status
             if (_nodeMetadata.NodeType != NodeType.Master)
                 return [];
 
-            var record = _entityDiscoveryService.Discover(r => r.IterationId == entity.Id).SingleOrDefault();
+            var record = _entityDiscoveryService.Discover(r => r.IterationId == entity.Id &&
+                r.RequestId == entity.HttpRequest?.Id && r.Node.Metadata.NodeType == NodeType.Master)?.SingleOrDefault();
             if (record is null)
                 return [];
 

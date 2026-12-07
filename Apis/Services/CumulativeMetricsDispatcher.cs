@@ -46,12 +46,7 @@ namespace Apis.Services
 
                 // Send to specific iteration subscribers
                 await _hubContext.Clients
-                    .Group(iterationGroup)
-                    .SendAsync("ReceiveCumulativeMetrics", snapshot, token);
-
-                // Also broadcast to "all" subscribers
-                await _hubContext.Clients
-                    .Group("all")
+                    .Groups(new[] { iterationGroup, "all" })
                     .SendAsync("ReceiveCumulativeMetrics", snapshot, token);
 
                 _logger.LogDebug(

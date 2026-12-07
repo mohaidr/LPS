@@ -78,14 +78,11 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 updated ??= false;
                 return updated.Value;
             }
-            QueryMetricsAsync(requestId, token);
-            var throughputMetrics = _aggregators[requestId.ToString()]
-                .OfType<IThroughputMetricCollector>();
-
-            foreach (var metric in throughputMetrics)
+            await ApplyAsync(requestId, token, async metrics =>
             {
-                await metric.IncreaseConnectionsCount(token);
-            }
+                foreach (var metric in metrics.OfType<IThroughputMetricCollector>())
+                    await metric.IncreaseConnectionsCount(token);
+            });
             updated ??= true;
             return updated.Value;
         }
@@ -115,14 +112,11 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 return updated.Value;
             }
 
-            QueryMetricsAsync(requestId, token);
-            var throughputMetrics = _aggregators[requestId.ToString()]
-                .OfType<IThroughputMetricCollector>();
-
-            foreach (var metric in throughputMetrics)
+            await ApplyAsync(requestId, token, async metrics =>
             {
-                await metric.IncreaseSkippedRequestsCount(token);
-            }
+                foreach (var metric in metrics.OfType<IThroughputMetricCollector>())
+                    await metric.IncreaseSkippedRequestsCount(token);
+            });
 
             updated ??= true;
             return updated.Value;
@@ -150,13 +144,11 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 updated ??= false;
                 return updated.Value;
             }
-            QueryMetricsAsync(requestId, token);
-            var throughputMetrics = _aggregators[requestId.ToString()]
-                .OfType<IThroughputMetricCollector>();
-            foreach (var metric in throughputMetrics)
+            await ApplyAsync(requestId, token, async metrics =>
             {
-                await metric.DecreseConnectionsCount(token);
-            }
+                foreach (var metric in metrics.OfType<IThroughputMetricCollector>())
+                    await metric.DecreseConnectionsCount(token);
+            });
             updated ??= true;
             return updated.Value;
         }
@@ -185,11 +177,8 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 updated ??= false;
                 return updated.Value;
             }
-            QueryMetricsAsync(requestId, token);
-            var responseMetrics = _aggregators[requestId.ToString()]
-                .OfType<IResponseMetricCollector>();
-           
-            var result = await Task.WhenAll(responseMetrics.Select(metric => metric.UpdateAsync(lpsResponse, token)));
+            await ApplyAsync(requestId, token, metrics =>
+                Task.WhenAll(metrics.OfType<IResponseMetricCollector>().Select(metric => metric.UpdateAsync(lpsResponse, token))));
             updated ??= true;
             return updated.Value;
         }
@@ -217,11 +206,11 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 updated ??= false;
                 return updated.Value;
             }
-            var dataTransmissionMetrics = await GetDataTransmissionMetricsAsync(requestId, token);
-            foreach (var metric in dataTransmissionMetrics)
+            await ApplyAsync(requestId, token, async metrics =>
             {
-                await metric.UpdateDataSentAsync(totalBytes, token);
-            }
+                foreach (var metric in metrics.OfType<IDataTransmissionMetricAggregator>())
+                    await metric.UpdateDataSentAsync(totalBytes, token);
+            });
             updated ??= true;
             return updated.Value;
         }
@@ -250,13 +239,26 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 updated ??= false;
                 return updated.Value;
             }
-            var dataTransmissionMetrics = await GetDataTransmissionMetricsAsync(requestId, token);
-            foreach (var metric in dataTransmissionMetrics)
+            await ApplyAsync(requestId, token, async metrics =>
             {
-                await metric.UpdateDataReceivedAsync(totalBytes, token);
-            }
-            updated ??= false;
+                foreach (var metric in metrics.OfType<IDataTransmissionMetricAggregator>())
+                    await metric.UpdateDataReceivedAsync(totalBytes, token);
+            });
+            updated ??= true;
             return updated.Value;
+        }
+        public async ValueTask UpdateSequenceMetricsAsync(Guid requestId, bool started, double elapsedMs, bool completed, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_nodeMetaData.NodeType != Nodes.NodeType.Master)
+                throw new InvalidOperationException("Remote sequence telemetry must be delivered to the master.");
+            var masterRequestId = await DiscoverRequestIdOnMaster(requestId, token);
+            var iteration = _metricAggregatorFactory.Iterations.SingleOrDefault(value =>
+                value.IsRequestSequence && value.HttpRequests[0].Id == masterRequestId)
+                ?? throw new InvalidOperationException($"No master sequence matches request '{requestId}'.");
+            var sequence = _metricAggregatorFactory.GetSequence(iteration.Id);
+            if (started) sequence.RecordStarted();
+            else sequence.RecordFinished(elapsedMs, completed);
         }
         public async ValueTask<bool> TryUpdateDurationMetricAsync(Guid requestId, DurationMetricType metricType, double valueMs, CancellationToken token)
         {
@@ -314,61 +316,76 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 return updated.Value;
             }
 
-            foreach (var collector in durationCollectors)
+            await ApplyAsync(requestId, token, async _ =>
             {
-                switch (metricType)
+                foreach (var collector in durationCollectors)
                 {
-                    case DurationMetricType.TotalTime:
-                        await collector.UpdateTotalTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.ReceivingTime: // RENAMED
-                        await collector.UpdateReceivingTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.SendingTime:   // RENAMED
-                        await collector.UpdateSendingTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.TLSHandshakeTime:
-                        await collector.UpdateTLSHandshakeTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.TCPHandshakeTime:
-                        await collector.UpdateTCPHandshakeTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.TimeToFirstByte:
-                        await collector.UpdateTimeToFirstByteAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.WaitingTime:
-                        await collector.UpdateWaitingTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.ServerTime:
-                        await collector.UpdateServerTimeAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.ServerTimeDB:
-                        await collector.UpdateServerTimeDBAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.ServerTimeCache:
-                        await collector.UpdateServerTimeCacheAsync(valueMs, token);
-                        break;
-                    case DurationMetricType.ServerTimeApp:
-                        await collector.UpdateServerTimeAppAsync(valueMs, token);
-                        break;
+                    switch (metricType)
+                    {
+                        case DurationMetricType.TotalTime:
+                            await collector.UpdateTotalTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.ReceivingTime:
+                            await collector.UpdateReceivingTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.SendingTime:
+                            await collector.UpdateSendingTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.TLSHandshakeTime:
+                            await collector.UpdateTLSHandshakeTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.TCPHandshakeTime:
+                            await collector.UpdateTCPHandshakeTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.TimeToFirstByte:
+                            await collector.UpdateTimeToFirstByteAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.WaitingTime:
+                            await collector.UpdateWaitingTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.ServerTime:
+                            await collector.UpdateServerTimeAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.ServerTimeDB:
+                            await collector.UpdateServerTimeDBAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.ServerTimeCache:
+                            await collector.UpdateServerTimeCacheAsync(valueMs, token);
+                            break;
+                        case DurationMetricType.ServerTimeApp:
+                            await collector.UpdateServerTimeAppAsync(valueMs, token);
+                            break;
+                    }
                 }
-            }
+            });
 
             updated ??= true;
             return updated.Value;
         }
 
-        private async ValueTask<IEnumerable<IDataTransmissionMetricAggregator>> GetDataTransmissionMetricsAsync(Guid requestId, CancellationToken token)
+        private async Task ApplyAsync(Guid requestId, CancellationToken token, Func<IReadOnlyList<IMetricAggregator>, Task> update)
         {
             QueryMetricsAsync(requestId, token);
-            return _aggregators[requestId.ToString()]
-                .OfType<IDataTransmissionMetricAggregator>();
+            var metrics = _aggregators[requestId.ToString()];
+            var iteration = metrics[0].HttpIteration;
+            if (!iteration.IsRequestSequence)
+            {
+                await update(metrics);
+                return;
+            }
+            // Keep parent/page observations on the same side of a window boundary.
+            var gate = _metricAggregatorFactory.GetAttributionGate(iteration.Id);
+            await gate.WaitAsync(token);
+            try { await update(metrics); }
+            finally { gate.Release(); }
         }
 
         private void QueryMetricsAsync(Guid requestId, CancellationToken token) // call this so in case the request id was sent by the worker to be translated to the matching one on the master
         {
-            var iteration = _metricAggregatorFactory.Iterations.Single(iteration => iteration.HttpRequest.Id == requestId);
-            _metricAggregatorFactory.TryGet(iteration.Id, out IReadOnlyList<IMetricAggregator> aggregators);
+            token.ThrowIfCancellationRequested();
+            if (_aggregators.ContainsKey(requestId.ToString())) return;
+            if (!_metricAggregatorFactory.TryGetForRequest(requestId, out var aggregators))
+                throw new InvalidOperationException($"No metric registration exists for request '{requestId}'.");
             _aggregators.TryAdd(requestId.ToString(), aggregators);
         }
         private async Task<Guid> DiscoverRequestIdOnMaster(Guid requestId, CancellationToken token)

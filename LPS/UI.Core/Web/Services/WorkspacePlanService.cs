@@ -42,11 +42,17 @@ public sealed class WorkspacePlanService : IWorkspacePlanService
     {
         if (plan.Rounds == null || plan.Iterations == null || plan.Variables == null || plan.Environments == null
             || plan.Rounds.Any(round => round == null || round.Iterations == null || round.ReferencedIterations == null
-                || round.Iterations.Any(iteration => iteration?.HttpRequest == null))
-            || plan.Iterations.Any(iteration => iteration?.HttpRequest == null)
+                || round.Iterations.Any(iteration => iteration == null || (iteration.HttpRequests == null && iteration.HttpRequest == null)))
+            || plan.Iterations.Any(iteration => iteration == null || (iteration.HttpRequests == null && iteration.HttpRequest == null))
             || plan.Variables.Any(variable => variable == null) || plan.Environments.Any(environment => environment == null))
             throw new ValidationException(new[] { new ValidationFailure("Plan", "Plan collections cannot be null and every iteration requires an HTTP request.") });
         var validation = new PlanValidator(plan).Validate();
+        foreach (var round in plan.Rounds)
+            foreach (var iteration in round.Iterations.Concat(plan.Iterations.Where(item => round.ReferencedIterations.Contains(item.Name))))
+                if (iteration.HttpRequests != null &&
+                    string.IsNullOrWhiteSpace(BuildServices.LPSIteration.IterationRequests.GetBaseUrl(iteration, round.BaseUrl)) &&
+                    iteration.HttpRequests.Any(request => request?.URL?.StartsWith("/", StringComparison.Ordinal) == true))
+                    validation.Errors.Add(new ValidationFailure("BaseUrl", $"Iteration '{iteration.Name}' requires an iteration or round base URL for relative pages."));
         if (!plan.Rounds.Any(round => round.Iterations.Count > 0 || round.ReferencedIterations.Count > 0) && plan.Iterations.Count == 0)
             validation.Errors.Add(new ValidationFailure("Rounds", "Add at least one request to the plan."));
         if (!validation.IsValid)

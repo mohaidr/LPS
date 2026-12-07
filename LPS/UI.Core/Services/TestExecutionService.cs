@@ -156,7 +156,7 @@ namespace LPS.UI.Core.Services
             var plan = _preparedPlan ?? throw new InvalidOperationException("No prepared plan is available.");
             _preparedPlan = null;
             var hosts = plan.GetReadOnlyRounds().SelectMany(round => round.GetReadOnlyIterations()
-                .Select(iteration => ((HttpIteration)iteration).HttpRequest.Url.BaseUrl));
+                .SelectMany(iteration => ((HttpIteration)iteration).HttpRequests.Select(request => request.Url.BaseUrl)));
             await _warmupService.TryWarmUpAsync(hosts.Distinct(), requestsPerHost: 1, ct: parameters.CancellationToken);
             await ExecutePlanAsync(plan, parameters);
         }
@@ -301,7 +301,8 @@ namespace LPS.UI.Core.Services
             {
                 if (executePlan)
                 {
-                    var hosts = plan.GetReadOnlyRounds().SelectMany(r => r.GetReadOnlyIterations().Select(iteration =>  ((HttpIteration)iteration).HttpRequest.Url.BaseUrl));
+                    var hosts = plan.GetReadOnlyRounds().SelectMany(r => r.GetReadOnlyIterations()
+                        .SelectMany(iteration => ((HttpIteration)iteration).HttpRequests.Select(request => request.Url.BaseUrl)));
                     await _warmupService.TryWarmUpAsync(hosts.Distinct(), requestsPerHost: 1, ct: parameters.CancellationToken);
                 }
                 
@@ -390,50 +391,54 @@ namespace LPS.UI.Core.Services
 
         private HttpIteration ProcessIteration(RoundDto roundDto, HttpIterationDto iterationDto)
         {
-            if (iterationDto.HttpRequest?.URL != null &&
-                roundDto?.BaseUrl != null &&
-                !iterationDto.HttpRequest.URL.StartsWith("http://") &&
-                !iterationDto.HttpRequest.URL.StartsWith("https://"))
-            {
-                if (iterationDto.HttpRequest.URL.StartsWith("$") && roundDto.BaseUrl.StartsWith("$"))
-                {
-                    throw new InvalidOperationException(
-                        "Either the base URL or the local URL is defined as a variable, but runtime handling of both as variables is not supported. " +
-                        "Consider setting the base URL as a global variable and reusing it in the local variable.");
-                }
-                iterationDto.HttpRequest.URL = $"{roundDto.BaseUrl}{iterationDto.HttpRequest.URL}";
-            }
+            var baseUrl = LPS.UI.Core.BuildServices.LPSIteration.IterationRequests.GetBaseUrl(iterationDto, roundDto?.BaseUrl);
+            var requestDtos = LPS.UI.Core.BuildServices.LPSIteration.IterationRequests.Resolve(iterationDto, roundDto?.BaseUrl);
 
             var iterationCommand = _mapper.Map<HttpIteration.SetupCommand>(iterationDto);
             var iterationEntity = new HttpIteration(iterationCommand, _skipIfEvaluator, _logger, _runtimeOperationIdProvider);
 
             if (iterationEntity.IsValid)
             {
-                var requestCommand = _mapper.Map<HttpRequest.SetupCommand>(iterationDto.HttpRequest);
-                var request = new HttpRequest(requestCommand, _logger, _runtimeOperationIdProvider);
-                if (request.IsValid)
+                var requests = new List<HttpRequest>();
+                foreach (var requestDto in requestDtos)
                 {
-                    if (iterationDto?.HttpRequest?.Capture != null)
+                    var sequenceUrl = iterationDto.HttpRequests == null ? null :
+                        new LPS.Domain.LPSRequest.LPSHttpRequest.RequestSequenceUrl(baseUrl, iterationDto.HttpRequests[requests.Count].URL);
+                    var requestCommand = _mapper.Map<HttpRequest.SetupCommand>(requestDto, options =>
                     {
-                        var captureCommand = _mapper.Map<CaptureHandler.SetupCommand>(iterationDto.HttpRequest.Capture);
-                        var capture = new CaptureHandler(captureCommand, _logger, _runtimeOperationIdProvider);
-                        if (capture.IsValid)
+                        if (sequenceUrl != null)
+                            options.Items[nameof(HttpRequest.SetupCommand.SequenceUrl)] = sequenceUrl;
+                    });
+                    requestCommand.SequenceUrl = sequenceUrl;
+                    var request = new HttpRequest(requestCommand, _logger, _runtimeOperationIdProvider);
+                    if (request.IsValid)
+                    {
+                        if (requestDto.Capture != null)
                         {
-                            request.SetCapture(capture);
+                            var captureCommand = _mapper.Map<CaptureHandler.SetupCommand>(requestDto.Capture);
+                            var capture = new CaptureHandler(captureCommand, _logger, _runtimeOperationIdProvider);
+                            if (capture.IsValid)
+                            {
+                                request.SetCapture(capture);
+                            }
+                            else
+                            {
+                                throw new InvalidLPSEntityException(
+                                    $"Invalid Capture handler defined in the iteration {iterationDto.Name}, Please fix the validation errors and try again");
+                            }
                         }
-                        else
-                        {
-                            throw new InvalidLPSEntityException(
-                                $"Invalid Capture handler defined in the iteration {iterationDto.Name}, Please fix the validation errors and try again");
-                        }
+                        requests.Add(request);
                     }
-                    iterationEntity.SetHttpRequest(request);
+                    else
+                    {
+                        throw new InvalidLPSEntityException(
+                            $"Invalid HttpRequest in the iteration {iterationDto.Name}, Please fix the validation errors and try again");
+                    }
                 }
+                if (iterationDto.HttpRequests != null)
+                    iterationEntity.SetHttpRequests(requests, baseUrl);
                 else
-                {
-                    throw new InvalidLPSEntityException(
-                        $"Invalid HttpRequest in the iteration {iterationDto.Name}, Please fix the validation errors and try again");
-                }
+                    iterationEntity.SetHttpRequest(requests[0]);
                 return iterationEntity;
             }
             throw new InvalidLPSEntityException(
@@ -510,6 +515,8 @@ namespace LPS.UI.Core.Services
                                     s.Timestamp,
                                     s.ExecutionStatus,
                                     s.IsFinal,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.Throughput
                                 })
                                 .ToList();
@@ -528,6 +535,8 @@ namespace LPS.UI.Core.Services
                                     s.Timestamp,
                                     s.ExecutionStatus,
                                     s.IsFinal,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.Duration
                                 })
                                 .ToList();
@@ -546,6 +555,8 @@ namespace LPS.UI.Core.Services
                                     s.Timestamp,
                                     s.ExecutionStatus,
                                     s.IsFinal,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.DataTransmission
                                 })
                                 .ToList();
@@ -564,6 +575,8 @@ namespace LPS.UI.Core.Services
                                     s.Timestamp,
                                     s.ExecutionStatus,
                                     s.IsFinal,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.ResponseCodes
                                 })
                                 .ToList();
@@ -586,6 +599,8 @@ namespace LPS.UI.Core.Services
                                     s.WindowSequence,
                                     s.WindowStart,
                                     s.WindowEnd,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.Throughput
                                 })
                                 .ToList();
@@ -604,6 +619,8 @@ namespace LPS.UI.Core.Services
                                     s.WindowSequence,
                                     s.WindowStart,
                                     s.WindowEnd,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.Duration
                                 })
                                 .ToList();
@@ -622,6 +639,8 @@ namespace LPS.UI.Core.Services
                                     s.WindowSequence,
                                     s.WindowStart,
                                     s.WindowEnd,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.DataTransmission
                                 })
                                 .ToList();
@@ -640,6 +659,8 @@ namespace LPS.UI.Core.Services
                                     s.WindowSequence,
                                     s.WindowStart,
                                     s.WindowEnd,
+                                    s.Pages,
+                                    s.Sequence,
                                     Metric = s.ResponseCodes
                                 })
                                 .ToList();

@@ -56,6 +56,8 @@ namespace LPS.UI.Common.DTOs
             public string MaxDelayInMs { get; set; } = string.Empty;
         }
 
+        public string? Name { get; set; }
+
         // URL for the HTTP request (supports placeholders)
         [YamlAlias("url")]
         [YamlMember(Alias = "url")]
@@ -127,6 +129,7 @@ namespace LPS.UI.Common.DTOs
             targetDto = new HttpRequestDto
             {
                 URL = this.URL,
+                Name = this.Name,
                 HttpMethod = this.HttpMethod,
                 HttpVersion = this.HttpVersion,
                 SkipIf = this.SkipIf,

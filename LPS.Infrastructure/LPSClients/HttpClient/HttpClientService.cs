@@ -246,14 +246,18 @@ namespace LPS.Infrastructure.LPSClients
                         if (captureResponse)
                         {
                             var key = $"{httpRequestEntity.Capture.To }-{ (httpRequestEntity.Capture.MakeGlobal != true ? this.SessionId : string.Empty)}";
-                            var lockHandle = await _variablelocker.LockOrNullAsync(key, 0, token);
+                            var lockHandle = httpRequestEntity.CaptureEveryResponse
+                                ? await _variablelocker.LockAsync(key, token)
+                                : await _variablelocker.LockOrNullAsync(key, 0, token);
                             if (lockHandle != null) // Successfully acquired lock
                             {
                                 using (lockHandle)
                                 {
                                     // Check if variable is already cached - skip processing if so
                                     var cacheKey = $"{CachePrefixes.Variable}{key}";
-                                    var cachedVariable = await _httpResponseVariableHolderCacheInstance.GetItemAsync(cacheKey);
+                                    var cachedVariable = httpRequestEntity.CaptureEveryResponse
+                                        ? null
+                                        : await _httpResponseVariableHolderCacheInstance.GetItemAsync(cacheKey);
                                     if (cachedVariable == null)
                                     {
                                         var rawContent = await _memoryCacheService.GetItemAsync($"{CachePrefixes.Content}{httpRequestEntity.Id}-{SessionId}");
@@ -327,7 +331,8 @@ namespace LPS.Infrastructure.LPSClients
                                         }
 
                                         // Cache the variable for 5 seconds to prevent redundant updates
-                                        await _httpResponseVariableHolderCacheInstance.SetItemAsync(cacheKey, (HttpResponseVariableHolder)responseVariableHolder, TimeSpan.FromSeconds(5));
+                                        if (!httpRequestEntity.CaptureEveryResponse)
+                                            await _httpResponseVariableHolderCacheInstance.SetItemAsync(cacheKey, (HttpResponseVariableHolder)responseVariableHolder, TimeSpan.FromSeconds(5));
                                     }
 
                                 }
@@ -345,7 +350,7 @@ namespace LPS.Infrastructure.LPSClients
 
                         //Update Response Break Down Metrics
                         await _metricsService.TryUpdateResponseMetricsAsync(httpRequestEntity.Id, responseCommand, linkedCts.Token);
-                        await _hostMetricsService.UpdateResponseAsync(resolvedHostKey, responseCommand, linkedCts.Token);
+                        await _hostMetricsService.UpdateResponseAsync(resolvedHostKey, httpRequestEntity.Id, responseCommand, linkedCts.Token);
                         await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, linkedCts.Token); // RENAMED
                         await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, linkedCts.Token);
                         await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TotalTime, responseCommand.TotalTime.TotalMilliseconds, linkedCts.Token);
@@ -424,7 +429,7 @@ namespace LPS.Infrastructure.LPSClients
                 lpsHttpResponse.SetHttpRequest(httpRequestEntity);
                 await _metricsService.TryUpdateResponseMetricsAsync(httpRequestEntity.Id, lpsResponseCommand, token);
                 if (hostKey != null)
-                    await _hostMetricsService.UpdateResponseAsync(hostKey.Value, lpsResponseCommand, token);
+                    await _hostMetricsService.UpdateResponseAsync(hostKey.Value, httpRequestEntity.Id, lpsResponseCommand, token);
                 await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, token); // RENAMED
                 if (hostKey != null)
                     await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, token);

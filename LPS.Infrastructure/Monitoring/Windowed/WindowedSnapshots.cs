@@ -2,7 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Text.Json.Serialization;
 using LPS.Domain;
+using LPS.Infrastructure.Monitoring.Metrics;
 
 namespace LPS.Infrastructure.Monitoring.Windowed
 {
@@ -32,6 +34,10 @@ namespace LPS.Infrastructure.Monitoring.Windowed
         /// Frontend should update status display when this is true.
         /// </summary>
         public bool IsFinal { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<WindowedPageSnapshot>? Pages { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public SequenceMetricData? Sequence { get; init; }
         public IReadOnlyList<CoolingPeriod> CoolingPeriods { get; init; } = Array.Empty<CoolingPeriod>();
 
         // Windowed data (for charts - trends over time)
@@ -49,6 +55,20 @@ namespace LPS.Infrastructure.Monitoring.Windowed
 
         public bool HasData => Duration != null || Throughput != null || 
                                ResponseCodes != null || DataTransmission != null;
+    }
+
+    public sealed class WindowedPageSnapshot
+    {
+        public Guid PageId { get; init; }
+        public int PageIndex { get; init; }
+        public string PageName { get; init; } = string.Empty;
+        public string TargetUrl { get; init; } = string.Empty;
+        public string HttpMethod { get; init; } = string.Empty;
+        public string HttpVersion { get; init; } = string.Empty;
+        public WindowedThroughputData? Throughput { get; init; }
+        public WindowedDurationData? Duration { get; init; }
+        public WindowedResponseCodeData? ResponseCodes { get; init; }
+        public WindowedDataTransmissionData? DataTransmission { get; init; }
     }
 
     #region Windowed Data Types (for charts)

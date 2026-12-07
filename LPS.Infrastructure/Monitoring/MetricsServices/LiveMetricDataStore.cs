@@ -70,7 +70,7 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
                 throw new ArgumentNullException(nameof(snapshot));
             }
 
-            var entry = _store.GetOrAdd(iteration.Id, _ => new Entry(iteration));
+            var entry = _store.GetOrAdd(snapshot.PageId ?? iteration.Id, _ => new Entry(iteration));
             var per = entry.Types.GetOrAdd(snapshot.MetricType, _ => new PerType());
 
             // Push to history
@@ -153,10 +153,18 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
 
 
         public IEnumerable<HttpIteration> Iterations =>
-            _store.Values.Select(e => e.Iteration);
+            _store.Values.Select(e => e.Iteration).DistinctBy(iteration => iteration.Id);
 
         public bool Remove(Guid iterationId) =>
-            _store.TryRemove(iterationId, out _);
+            RemoveIteration(iterationId);
+
+        private bool RemoveIteration(Guid iterationId)
+        {
+            var removed = false;
+            foreach (var entry in _store.Where(pair => pair.Value.Iteration.Id == iterationId))
+                removed |= _store.TryRemove(entry.Key, out _);
+            return removed;
+        }
 
         public void Clear() => _store.Clear();
     }

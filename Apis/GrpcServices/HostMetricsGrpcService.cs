@@ -49,7 +49,8 @@ namespace Apis.Services
                 StatusMessage = request.StatusReason,
                 IsSuccessStatusCode = request.IsSuccess
             };
-            await _hostMetricsService.UpdateResponseAsync(FromProto(request.HostKey), command, context.CancellationToken);
+            var requestId = string.IsNullOrEmpty(request.RequestId) ? Guid.Empty : Guid.Parse(request.RequestId);
+            await _hostMetricsService.UpdateResponseAsync(FromProto(request.HostKey), requestId, command, context.CancellationToken);
             return new HostMetricsResponse { Success = true };
         }
 

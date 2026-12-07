@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 
 namespace LPS.Infrastructure.Monitoring.Metrics
 {
-    public abstract class BaseMetricAggregator(HttpIteration httpIteration, ILogger logger, IRuntimeOperationIdProvider runtimeOperationIdProvider, ILiveMetricDataStore metricDataStore) : IMetricAggregator
+    public abstract class BaseMetricAggregator(HttpIteration httpIteration, ILogger logger, IRuntimeOperationIdProvider runtimeOperationIdProvider, ILiveMetricDataStore metricDataStore, HttpRequest pageRequest = null) : IMetricAggregator
     {
         protected static readonly JsonSerializerOptions MetricJsonSerializerOptions = new()
         {
@@ -20,6 +20,9 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         };
 
         protected HttpIteration _httpIteration = httpIteration;
+        protected HttpRequest MetricRequest { get; } = pageRequest ?? httpIteration.HttpRequest;
+        protected Guid MetricId { get; } = pageRequest?.Id ?? httpIteration.Id;
+        protected bool IsPage { get; } = pageRequest != null;
         protected abstract IMetricShapshot Snapshot { get; }
         protected ILogger _logger = logger;
         protected IRuntimeOperationIdProvider _runtimeOperationIdProvider = runtimeOperationIdProvider;
@@ -27,6 +30,16 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         public HttpIteration HttpIteration => _httpIteration;
 
         public abstract LPSMetricType MetricType { get; }
+
+        protected async Task PublishAsync(HttpMetricSnapshot snapshot, IMetricsVariableService variables, string roundName, string metricName, CancellationToken token)
+        {
+            if (IsPage)
+                snapshot.PageId = MetricId;
+            else
+                await variables.PutMetricAsync(roundName, _httpIteration.Name, metricName,
+                    JsonSerializer.Serialize(snapshot, MetricJsonSerializerOptions), token);
+            await _metricDataStore.PushAsync(_httpIteration, snapshot, token);
+        }
 
         public string Stringify()
         {

@@ -12,6 +12,7 @@ message HttpMetricMetadata {
   string httpMethod = 4;
   string url = 5;
   string httpVersion = 6;
+  string pageId = 7;
 }
 
 // Filter combination mode
@@ -31,6 +32,7 @@ message MetricRequest {
   string path = 7;
   string httpVersion = 8;
   FilterMode mode = 9;
+  string pageId = 10;
 }
 
 message RequestsRate {

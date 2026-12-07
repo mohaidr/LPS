@@ -93,6 +93,24 @@ namespace LPS.Domain
         {
             string httpIterationName = this.Name ?? string.Empty;
             HttpRequest = httpRequest != null && httpRequest.IsValid ? httpRequest : throw new InvalidLPSEntityException($"In the HTTP iteration '{httpIterationName}', the referenced LPS Entity of type {typeof(HttpRequest)} is either null or invalid.");
+            HttpRequests = Array.AsReadOnly(new[] { HttpRequest });
+            IsRequestSequence = false;
+            BaseUrl = null;
+        }
+        public void SetHttpRequests(IEnumerable<HttpRequest> requests, string baseUrl)
+        {
+            ArgumentNullException.ThrowIfNull(requests);
+            var ordered = requests.ToArray();
+            if (ordered.Length == 0 || ordered.Any(request => request == null || !request.IsValid))
+                throw new InvalidLPSEntityException($"Iteration '{Name}' requires at least one valid HTTP request.");
+            if (ordered.Select(request => request.Id).Distinct().Count() != ordered.Length)
+                throw new InvalidLPSEntityException($"Requests in iteration '{Name}' require distinct identities.");
+            HttpRequests = Array.AsReadOnly(ordered);
+            foreach (var request in ordered)
+                request.CaptureEveryResponse = true;
+            HttpRequest = ordered[0];
+            BaseUrl = baseUrl;
+            IsRequestSequence = true;
         }
         private void Setup(SetupCommand command)
         {
@@ -133,7 +151,10 @@ namespace LPS.Domain
                 clone.StartupDelay = this.StartupDelay;
                 clone.RequestCount = this.RequestCount;
                 clone.Mode = this.Mode;
-                clone.HttpRequest = (HttpRequest)this.HttpRequest.Clone();
+                if (IsRequestSequence)
+                    clone.SetHttpRequests(HttpRequests.Select(request => (HttpRequest)request.Clone()), BaseUrl);
+                else
+                    clone.SetHttpRequest((HttpRequest)this.HttpRequest.Clone());
                 clone.Duration = this.Duration;
                 clone.CoolDownTime = this.CoolDownTime;
                 clone.BatchSize = this.BatchSize;

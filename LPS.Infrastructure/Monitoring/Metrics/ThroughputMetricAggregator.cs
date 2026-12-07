@@ -49,7 +49,7 @@ namespace LPS.Infrastructure.Monitoring.Metrics
             IMetricsVariableService metricsVariableService,
             IRuleService failureRulesService,
             ILiveMetricDataStore metricDataStore,
-            LiveMetricsPublishingOptions publishingOptions) : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore)
+            LiveMetricsPublishingOptions publishingOptions, HttpRequest pageRequest = null) : base(httpIteration, logger, runtimeOperationIdProvider, metricDataStore, pageRequest)
         {
             _httpIteration = httpIteration ?? throw new ArgumentNullException(nameof(httpIteration));
             _metricsVariableService = metricsVariableService ?? throw new ArgumentNullException(nameof(metricsVariableService));
@@ -62,9 +62,9 @@ namespace LPS.Infrastructure.Monitoring.Metrics
                 roundName,
                 _httpIteration.Id,
                 _httpIteration.Name,
-                _httpIteration.HttpRequest.HttpMethod,
-                _httpIteration.HttpRequest.Url.Url,
-                _httpIteration.HttpRequest.HttpVersion);
+                MetricRequest.HttpMethod,
+                MetricRequest.Url.Url,
+                MetricRequest.HttpVersion);
             _throughputWatch = new Stopwatch();
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _runtimeOperationIdProvider = runtimeOperationIdProvider ?? throw new ArgumentNullException(nameof(runtimeOperationIdProvider));
@@ -84,7 +84,7 @@ namespace LPS.Infrastructure.Monitoring.Metrics
 
             int successCount = 0;
             int failedCount = 0;
-            if (_metricDataStore.TryGetLatest(_httpIteration.Id, LPSMetricType.ResponseCode, out ResponseCodeMetricSnapshot snapshot))
+            if (_metricDataStore.TryGetLatest(MetricId, LPSMetricType.ResponseCode, out ResponseCodeMetricSnapshot snapshot))
             {
                 // Calculate success/failed based on error status codes from failure rules
                 foreach (var summary in snapshot.ResponseSummaries)
@@ -314,14 +314,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         #nullable restore
 
         // NEW: Serialize and push to Metrics variable system
-        private async Task PushMetricAsync(ThroughputMetricSnapshot snapshot, CancellationToken token)
-        {
-            var json = JsonSerializer.Serialize(snapshot, MetricJsonSerializerOptions);
-
-            await _metricsVariableService.PutMetricAsync(_roundName, _httpIteration.Name, MetricName, json, token);
-
-            await _metricDataStore.PushAsync(_httpIteration, snapshot, token);
-        }
+        private Task PushMetricAsync(ThroughputMetricSnapshot snapshot, CancellationToken token) =>
+            PublishAsync(snapshot, _metricsVariableService, _roundName, MetricName, token);
 
     }
 

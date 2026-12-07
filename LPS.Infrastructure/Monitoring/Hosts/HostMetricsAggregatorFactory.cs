@@ -3,6 +3,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
 using LPS.Domain.Domain.Common.Extensions;
@@ -11,6 +13,7 @@ using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.Entity;
 using LPS.Infrastructure.Monitoring.Cumulative;
 using LPS.Infrastructure.Monitoring.Windowed;
+using LPS.Infrastructure.Monitoring.Metrics;
 
 namespace LPS.Infrastructure.Monitoring.Hosts
 {
@@ -31,6 +34,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         private readonly ILiveMetricDataStore? _liveMetricDataStore;
         private readonly HostExecutionStatusTracker? _executionStatus;
         private readonly ICoolingTracker? _coolingTracker;
+        private readonly IRuleService? _rulesService;
         private bool _disposed;
 
         public HostMetricsAggregatorFactory()
@@ -46,7 +50,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             IEntityRepositoryService entityRepositoryService,
             IIterationStatusMonitor iterationStatusMonitor,
             ILiveMetricDataStore liveMetricDataStore,
-            ICoolingTracker? coolingTracker = null)
+            ICoolingTracker? coolingTracker = null,
+            IRuleService? rulesService = null)
         {
             _windowedQueue = windowedQueue;
             _windowedCoordinator = windowedCoordinator;
@@ -56,6 +61,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             _entityRepositoryService = entityRepositoryService;
             _liveMetricDataStore = liveMetricDataStore;
             _coolingTracker = coolingTracker;
+            _rulesService = rulesService;
             _executionStatus = new HostExecutionStatusTracker(iterationStatusMonitor);
         }
 
@@ -79,12 +85,27 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         {
             var aggregator = GetOrCreate(hostKey);
             var iteration = _metricAggregatorFactory?.Iterations
-                .SingleOrDefault(candidate => candidate.HttpRequest.Id == requestId);
+                .SingleOrDefault(candidate => candidate.HttpRequests.Any(request => request.Id == requestId));
 
             if (iteration != null)
-                _executionStatus?.Track(hostKey, iteration);
+                _executionStatus?.Track(hostKey, iteration, requestId);
 
             return aggregator;
+        }
+
+        public async ValueTask<bool?> ClassifyResponseAsync(Guid requestId, int statusCode, CancellationToken token)
+        {
+            // Standalone factories have no rule context; their callers supply snapshot counts.
+            if (_metricAggregatorFactory == null) return null;
+            if (requestId == Guid.Empty)
+                throw new InvalidOperationException("Host response attribution requires a request ID. The master and all workers must use matching builds.");
+            if (_rulesService == null)
+                throw new InvalidOperationException("Host response attribution requires the rule service.");
+            if (!_metricAggregatorFactory.TryGetForRequest(requestId, out var aggregators) ||
+                aggregators.OfType<BaseMetricAggregator>().FirstOrDefault() is not { } aggregator ||
+                await aggregator.GetSnapshotAsync(token) is not HttpMetricSnapshot snapshot)
+                throw new InvalidOperationException($"No metric scope was found for request '{requestId}'.");
+            return _rulesService.IsErrorStatusCode(aggregator.HttpIteration, snapshot.RoundName, statusCode);
         }
 
         // Pre-create aggregators and seed status for every iteration whose host is already resolved
@@ -96,16 +117,17 @@ namespace LPS.Infrastructure.Monitoring.Hosts
 
             foreach (var iteration in _entityRepositoryService.Query<HttpIteration>())
             {
-                var url = iteration.HttpRequest?.Url;
-                if (url is null || string.IsNullOrEmpty(url.HostName) || url.HostName.IsPlaceholder())
-                    continue;
-
-                if (!Uri.TryCreate(url.BaseUrl, UriKind.Absolute, out var uri))
-                    continue;
-
-                var hostKey = HostKey.From(uri);
-                GetOrCreate(hostKey);
-                _executionStatus?.Track(hostKey, iteration);
+                foreach (var request in iteration.HttpRequests)
+                {
+                    var url = request.Url;
+                    if (url is null || string.IsNullOrEmpty(url.HostName) || url.HostName.IsPlaceholder())
+                        continue;
+                    if (!Uri.TryCreate(url.BaseUrl, UriKind.Absolute, out var uri))
+                        continue;
+                    var hostKey = HostKey.From(uri);
+                    GetOrCreate(hostKey);
+                    _executionStatus?.Track(hostKey, iteration, request.Id);
+                }
             }
         }
 

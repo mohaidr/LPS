@@ -16,6 +16,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         ValueTask DecreaseConnectionsCountAsync(HostKey hostKey, CancellationToken token);
         ValueTask IncreaseSkippedRequestsCountAsync(HostKey hostKey, CancellationToken token);
         ValueTask UpdateResponseAsync(HostKey hostKey, HttpResponse.SetupCommand response, CancellationToken token);
+        ValueTask UpdateResponseAsync(HostKey hostKey, Guid requestId, HttpResponse.SetupCommand response, CancellationToken token);
         ValueTask UpdateDurationAsync(HostKey hostKey, DurationMetricType metricType, double valueMs, CancellationToken token);
         ValueTask UpdateDataSentAsync(HostKey hostKey, double totalBytes, CancellationToken token);
         ValueTask UpdateDataReceivedAsync(HostKey hostKey, double totalBytes, CancellationToken token);

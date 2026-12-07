@@ -1,0 +1,28 @@
+@baseUrl = http://localhost:8010
+
+### Preview ordered pages and reuse the first response's body
+POST {{baseUrl}}/api/workspace/requests/sequence
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "name": "Example sequence",
+  "baseUrl": "https://api.example.com",
+  "httpRequest": null,
+  "httpRequests": [
+    {
+      "name": "Login",
+      "url": "/login",
+      "httpMethod": "POST",
+      "httpVersion": "1.1",
+      "capture": { "to": "LoginResponse", "as": "Json" }
+    },
+    {
+      "name": "Account",
+      "url": "https://accounts.example.com/account",
+      "httpMethod": "GET",
+      "httpVersion": "1.1",
+      "httpHeaders": { "Authorization": "Bearer ${LoginResponse.Body.token}" }
+    }
+  ]
+}

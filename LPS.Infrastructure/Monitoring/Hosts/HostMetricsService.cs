@@ -79,7 +79,10 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             await _factory.GetOrCreate(hostKey).IncreaseSkippedRequestsCountAsync(token);
         }
 
-        public async ValueTask UpdateResponseAsync(HostKey hostKey, HttpResponse.SetupCommand response, CancellationToken token)
+        public ValueTask UpdateResponseAsync(HostKey hostKey, HttpResponse.SetupCommand response, CancellationToken token) =>
+            UpdateResponseAsync(hostKey, Guid.Empty, response, token);
+
+        public async ValueTask UpdateResponseAsync(HostKey hostKey, Guid requestId, HttpResponse.SetupCommand response, CancellationToken token)
         {
             ArgumentNullException.ThrowIfNull(response);
             if (IsWorker)
@@ -89,11 +92,22 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                     HostKey = ToProto(hostKey),
                     StatusCode = (int)response.StatusCode,
                     StatusReason = response.StatusMessage ?? response.StatusCode.ToString(),
-                    IsSuccess = response.IsSuccessStatusCode
+                    IsSuccess = response.IsSuccessStatusCode,
+                    RequestId = requestId == Guid.Empty ? "" : requestId.ToString()
                 }, cancellationToken: token);
                 return;
             }
-            await _factory.GetOrCreate(hostKey).UpdateResponseAsync(response, token);
+            var aggregator = _factory.GetOrCreate(hostKey);
+            var masterRequestId = Guid.Empty;
+            if (requestId != Guid.Empty)
+            {
+                masterRequestId = ResolveMasterRequestId(requestId);
+                if (masterRequestId == Guid.Empty)
+                    throw new InvalidOperationException($"Cannot attribute the host response for request '{requestId}'.");
+            }
+            var failed = await _factory.ClassifyResponseAsync(masterRequestId, (int)response.StatusCode, token);
+            await aggregator.UpdateResponseAsync(response, token);
+            if (failed.HasValue) aggregator.RecordRuleResult(failed.Value);
         }
 
         public async ValueTask UpdateDurationAsync(HostKey hostKey, DurationMetricType metricType, double valueMs, CancellationToken token)

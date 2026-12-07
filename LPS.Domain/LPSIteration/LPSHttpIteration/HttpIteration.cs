@@ -85,6 +85,9 @@ namespace LPS.Domain
         public IterationMode? Mode { get; private set; }
         public bool MaximizeThroughput { get; private set; }
         public HttpRequest HttpRequest { get; protected set; }
+        public IReadOnlyList<HttpRequest> HttpRequests { get; private set; } = Array.Empty<HttpRequest>();
+        public bool IsRequestSequence { get; private set; }
+        public string BaseUrl { get; private set; }
         
         // Inline operator support for termination rules
         public ICollection<TerminationRule> TerminationRules { get; private set; }
