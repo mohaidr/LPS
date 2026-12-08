@@ -13,6 +13,24 @@ namespace LPS.UnitTest
 {
     public class SerializationDefaultValueTests
     {
+        [Theory]
+        [InlineData("true")]
+        [InlineData("false")]
+        [InlineData("$FreshCapture")]
+        public void CaptureFreshness_RoundTripsThroughJsonYamlAndDeepCopies(string value)
+        {
+            var request = new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET", CaptureEveryResponse = value };
+            request.DeepCopy(out var copy);
+            Assert.Equal(value, copy.CaptureEveryResponse);
+            var yaml = SerializationHelper.SerializeToYaml(request);
+            Assert.Equal(value != "true", yaml.Contains("captureEveryResponse:"));
+            Assert.Equal(value, SerializationHelper.DeserializeFromYaml<HttpRequestDto>(yaml).CaptureEveryResponse);
+            Assert.Equal(value, SerializationHelper.Deserialize<HttpRequestDto>(SerializationHelper.Serialize(request)).CaptureEveryResponse);
+            var defaults = new WorkspacePlanDefaultsService().Get(CancellationToken.None);
+            Assert.Equal("true", defaults.Types[defaults.Roots["request"]]["captureEveryResponse"].DefaultValue);
+            Assert.Equal(value, request.CaptureEveryResponse);
+        }
+
         public sealed class PropertyPolicyDto
         {
             [DefaultValue("false")]

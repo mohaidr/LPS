@@ -52,6 +52,7 @@ namespace LPS.Domain
             public Payload? Payload { get; protected set; }
             public bool? DownloadHtmlEmbeddedResources { get; set; }
             public bool? SaveResponse { get; set; }
+            public bool? CaptureEveryResponse { get; set; } = true;
             public bool? SupportH2C { get; set; }
             public string? ClientCertificatePath { get; set; }
             public string? ClientCertificatePassword { get; set; }
@@ -90,6 +91,7 @@ namespace LPS.Domain
                 targetCommand.Payload = this.Payload;
                 targetCommand.DownloadHtmlEmbeddedResources = this.DownloadHtmlEmbeddedResources;
                 targetCommand.SaveResponse = this.SaveResponse;
+                targetCommand.CaptureEveryResponse = this.CaptureEveryResponse;
                 targetCommand.SupportH2C = this.SupportH2C;
                 targetCommand.ClientCertificatePath = this.ClientCertificatePath;
                 targetCommand.ClientCertificatePassword = this.ClientCertificatePassword;
@@ -160,6 +162,7 @@ namespace LPS.Domain
                 this.HttpHeaders = [];
                 this.DownloadHtmlEmbeddedResources = command.DownloadHtmlEmbeddedResources.HasValue ? command.DownloadHtmlEmbeddedResources.Value : false;
                 this.SaveResponse = command.SaveResponse ?? false;
+                this.CaptureEveryResponse = command.CaptureEveryResponse ?? true;
                 this.SupportH2C = command.SupportH2C;
                 this.ClientCertificatePath = command.ClientCertificatePath;
                 this.ClientCertificatePassword = command.ClientCertificatePassword;

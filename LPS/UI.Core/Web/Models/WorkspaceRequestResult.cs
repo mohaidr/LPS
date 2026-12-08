@@ -10,4 +10,5 @@ public sealed record WorkspaceRequestResult(
     string BodyEncoding,
     int BodyBytes,
     bool Truncated,
-    double ElapsedMilliseconds);
+    double ElapsedMilliseconds,
+    string? BodyBase64 = null);

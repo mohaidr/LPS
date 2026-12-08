@@ -36,9 +36,10 @@ using YamlDotNet.Core.Tokens;
 
 namespace LPS.Infrastructure.LPSClients
 {
-    public class HttpClientService : IClientService<HttpRequest, HttpResponse>
+    public class HttpClientService : IClientService<HttpRequest, HttpResponse>, IDisposable
     {
         readonly HttpClient httpClient;
+        private readonly bool _ownsHttpClient;
         readonly ILogger _logger;
         private static int _clientNumber;
         private static object _lock = new();
@@ -48,8 +49,8 @@ namespace LPS.Infrastructure.LPSClients
         readonly ICacheService<string> _memoryCacheService;
         readonly ICacheService<IHttpResponseVariableHolder> _httpResponseVariableHolderCacheInstance;
         readonly IRuntimeOperationIdProvider _runtimeOperationIdProvider;
-        readonly IMetricsService _metricsService;
-        readonly IHostMetricsService _hostMetricsService;
+        readonly IMetricsService? _metricsService;
+        readonly IHostMetricsService? _hostMetricsService;
         readonly IMessageService _messageService;
         readonly IResponseProcessingService _responseProcessingService;
         readonly ISessionManager _sessionManager;
@@ -65,11 +66,12 @@ namespace LPS.Infrastructure.LPSClients
             ICacheService<IHttpResponseVariableHolder> httpResponseVariableHolderCacheInstance,
             ISessionManager sessionManager,
             IMessageService messageService,
-            IMetricsService metricsService,
-            IHostMetricsService hostMetricsService,
+            IMetricsService? metricsService,
+            IHostMetricsService? hostMetricsService,
             IResponseProcessingService responseProcessingService,
             IVariableManager variableManager,
-            IPlaceholderResolverService placeholderResolver)
+            IPlaceholderResolverService placeholderResolver,
+            HttpClient? client = null)
         {
             ArgumentNullException.ThrowIfNull(config, nameof(config));
             _logger = logger;
@@ -83,78 +85,86 @@ namespace LPS.Infrastructure.LPSClients
             _variableManager = variableManager;
             _placeholderResolverService = placeholderResolver;
             _httpResponseVariableHolderCacheInstance = httpResponseVariableHolderCacheInstance;
-            SocketsHttpHandler socketsHandler = new()
+            _ownsHttpClient = client == null;
+            if (client != null)
             {
-                PooledConnectionLifetime = ((ILPSHttpClientConfiguration<HttpRequest>)config).PooledConnectionLifetime,
-                PooledConnectionIdleTimeout = ((ILPSHttpClientConfiguration<HttpRequest>)config).PooledConnectionIdleTimeout,
-                MaxConnectionsPerServer = ((ILPSHttpClientConfiguration<HttpRequest>)config).MaxConnectionsPerServer,
-                UseCookies = true,
-                AllowAutoRedirect = true,
-                MaxAutomaticRedirections = 5,
-                EnableMultipleHttp2Connections = true,
-                ConnectCallback = async (context, cancellationToken) =>
+                httpClient = client;
+            }
+            else
+            {
+                SocketsHttpHandler socketsHandler = new()
                 {
-                    // Measure DNS resolution time
-                    var dnsStopwatch = Stopwatch.StartNew();
-                    var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken);
-                    dnsStopwatch.Stop();
-
-                    // Store DNS resolution time in request options
-                    context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("DnsResolutionTime"), dnsStopwatch.Elapsed.TotalMilliseconds);
-
-                    // Measure TCP connect time using resolved IP address
-                    var tcpStopwatch = Stopwatch.StartNew();
-                    var socket = new Socket(addresses[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                    await socket.ConnectAsync(addresses[0], context.DnsEndPoint.Port, cancellationToken);
-                    tcpStopwatch.Stop();
-
-                    // Store TCP handshake time in request options
-                    context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TcpHandshakeTime"), tcpStopwatch.Elapsed.TotalMilliseconds);
-
-                    var netStream = new NetworkStream(socket, ownsSocket: true);
-
-                    // Decide TLS only for HTTPS
-                    bool isHttps =
-                        string.Equals(context.InitialRequestMessage?.RequestUri?.Scheme,
-                                      Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-                        || context.DnsEndPoint.Port == 443;
-
-                    if (!isHttps)
+                    PooledConnectionLifetime = ((ILPSHttpClientConfiguration<HttpRequest>)config).PooledConnectionLifetime,
+                    PooledConnectionIdleTimeout = ((ILPSHttpClientConfiguration<HttpRequest>)config).PooledConnectionIdleTimeout,
+                    MaxConnectionsPerServer = ((ILPSHttpClientConfiguration<HttpRequest>)config).MaxConnectionsPerServer,
+                    UseCookies = true,
+                    AllowAutoRedirect = true,
+                    MaxAutomaticRedirections = 5,
+                    EnableMultipleHttp2Connections = true,
+                    ConnectCallback = async (context, cancellationToken) =>
                     {
-                        // HTTP: no TLS, so TLS time is 0
-                        context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), 0.0);
-                        return netStream;
+                        // Measure DNS resolution time
+                        var dnsStopwatch = Stopwatch.StartNew();
+                        var addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, cancellationToken);
+                        dnsStopwatch.Stop();
+
+                        // Store DNS resolution time in request options
+                        context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("DnsResolutionTime"), dnsStopwatch.Elapsed.TotalMilliseconds);
+
+                        // Measure TCP connect time using resolved IP address
+                        var tcpStopwatch = Stopwatch.StartNew();
+                        var socket = new Socket(addresses[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+                        await socket.ConnectAsync(addresses[0], context.DnsEndPoint.Port, cancellationToken);
+                        tcpStopwatch.Stop();
+
+                        // Store TCP handshake time in request options
+                        context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TcpHandshakeTime"), tcpStopwatch.Elapsed.TotalMilliseconds);
+
+                        var netStream = new NetworkStream(socket, ownsSocket: true);
+
+                        // Decide TLS only for HTTPS
+                        bool isHttps =
+                            string.Equals(context.InitialRequestMessage?.RequestUri?.Scheme,
+                                          Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                            || context.DnsEndPoint.Port == 443;
+
+                        if (!isHttps)
+                        {
+                            // HTTP: no TLS, so TLS time is 0
+                            context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), 0.0);
+                            return netStream;
+                        }
+
+                        // HTTPS: Measure TLS handshake time
+                        var tlsStopwatch = Stopwatch.StartNew();
+                        var ssl = new SslStream(netStream, leaveInnerStreamOpen: false,
+                                                userCertificateValidationCallback: (_, __, ___, ____) => true);
+                        var sslOptions = new SslClientAuthenticationOptions
+                        {
+                            TargetHost = context.DnsEndPoint.Host
+                        };
+
+                        // Check if client certificate was provided in request options
+                        if (context.InitialRequestMessage.Options.TryGetValue(
+                            new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), out var clientCert))
+                        {
+                            sslOptions.ClientCertificates = new X509CertificateCollection { clientCert };
+                        }
+
+                        await ssl.AuthenticateAsClientAsync(sslOptions, cancellationToken);
+                        tlsStopwatch.Stop();
+
+                        // Store TLS handshake time in request options
+                        context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), tlsStopwatch.Elapsed.TotalMilliseconds);
+
+                        return ssl;
                     }
-
-                    // HTTPS: Measure TLS handshake time
-                    var tlsStopwatch = Stopwatch.StartNew();
-                    var ssl = new SslStream(netStream, leaveInnerStreamOpen: false,
-                                            userCertificateValidationCallback: (_, __, ___, ____) => true);
-                    var sslOptions = new SslClientAuthenticationOptions
-                    {
-                        TargetHost = context.DnsEndPoint.Host
-                    };
-
-                    // Check if client certificate was provided in request options
-                    if (context.InitialRequestMessage.Options.TryGetValue(
-                        new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), out var clientCert))
-                    {
-                        sslOptions.ClientCertificates = new X509CertificateCollection { clientCert };
-                    }
-
-                    await ssl.AuthenticateAsClientAsync(sslOptions, cancellationToken);
-                    tlsStopwatch.Stop();
-
-                    // Store TLS handshake time in request options
-                    context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), tlsStopwatch.Elapsed.TotalMilliseconds);
-
-                    return ssl;
-                }
-            };
-            httpClient = new HttpClient(socketsHandler)
-            {
-                Timeout = ((ILPSHttpClientConfiguration<HttpRequest>)config).Timeout
-            };
+                };
+                httpClient = new HttpClient(socketsHandler)
+                {
+                    Timeout = ((ILPSHttpClientConfiguration<HttpRequest>)config).Timeout
+                };
+            }
             var httpConfig = (ILPSHttpClientConfiguration<HttpRequest>)config;
             _serverTimeHeader = httpConfig.ServerTimeHeader;
             _serverTimeFormat = httpConfig.ServerTimeFormat;
@@ -165,8 +175,22 @@ namespace LPS.Infrastructure.LPSClients
             }
         }
 
-        public async Task<HttpResponse> SendAsync(HttpRequest httpRequestEntity, CancellationToken token = default)
+        public Task<HttpResponse> SendAsync(HttpRequest httpRequestEntity, CancellationToken token = default)
+            => SendCoreAsync(httpRequestEntity, null, null, token);
+
+        public async Task<HttpResponsePreview> SendPreviewAsync(HttpRequest request, int maximumBodyBytes,
+            CancellationToken token = default, HttpClient? transport = null)
         {
+            using var preview = new ResponseBodyPreview(maximumBodyBytes);
+            var response = await SendCoreAsync(request, preview, transport, token);
+            return new(response, preview.HttpVersion, preview.Headers, preview.ToArray(), preview.Truncated);
+        }
+
+        private async Task<HttpResponse> SendCoreAsync(HttpRequest httpRequestEntity, ResponseBodyPreview? preview,
+            HttpClient? transport, CancellationToken token)
+        {
+            ArgumentNullException.ThrowIfNull(httpRequestEntity);
+            var client = transport ?? httpClient;
             HttpResponse lpsHttpResponse;
             Stopwatch timeToHeadersWatch = new();
             TimeSpan downStreamTime = TimeSpan.FromSeconds(0);
@@ -176,6 +200,7 @@ namespace LPS.Infrastructure.LPSClients
             double dnsResolutionTime = 0;
             double uploadTime = 0;
             HttpRequestMessage httpRequestMessage = null;
+            X509Certificate2? clientCertificate = null;
             HostKey? hostKey = null;
             try
             {
@@ -183,37 +208,42 @@ namespace LPS.Infrastructure.LPSClients
                 {
                     using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, timeoutCts.Token);
                     {
-                        timeoutCts.CancelAfter(httpClient.Timeout);
+                        timeoutCts.CancelAfter(client.Timeout);
 
                         #region Build The Message
                         (httpRequestMessage, long dataSentSize) = await _messageService.BuildAsync(httpRequestEntity, this.SessionId, linkedCts.Token);
                         var resolvedHostKey = HostKey.From(httpRequestMessage.RequestUri);
                         hostKey = resolvedHostKey;
-                        httpRequestMessage.Content = httpRequestMessage.Content != null ? WrapWithProgressContentAsync(httpRequestEntity, httpRequestMessage.Content, httpRequestMessage, resolvedHostKey, linkedCts.Token) : httpRequestMessage.Content;
+                        if (preview == null && _metricsService != null && _hostMetricsService != null && httpRequestMessage.Content != null)
+                            httpRequestMessage.Content = WrapWithProgressContentAsync(httpRequestEntity, httpRequestMessage.Content, httpRequestMessage, resolvedHostKey, linkedCts.Token);
                         #endregion
 
                         #region Set Client Certificate
-                        if (!string.IsNullOrEmpty(httpRequestEntity.ClientCertificatePath))
+                        // Caller-supplied transports own their handler policy and client-certificate selection.
+                        if (_ownsHttpClient && !string.IsNullOrEmpty(httpRequestEntity.ClientCertificatePath))
                         {
-                            var clientCert = ClientCertificateLoader.Load(httpRequestEntity.ClientCertificatePath, httpRequestEntity.ClientCertificatePassword);
-                            httpRequestMessage.Options.Set(new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), clientCert);
+                            clientCertificate = ClientCertificateLoader.Load(httpRequestEntity.ClientCertificatePath, httpRequestEntity.ClientCertificatePassword);
+                            httpRequestMessage.Options.Set(new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), clientCertificate);
                         }
                         #endregion
 
                         //Update Throughput Metric
-                        await _metricsService.TryIncreaseConnectionsCountAsync(httpRequestEntity.Id, token);
-                        await _hostMetricsService.IncreaseConnectionsCountAsync(resolvedHostKey, httpRequestEntity.Id, token);
+                        if (preview == null && _metricsService != null && _hostMetricsService != null)
+                        {
+                            await _metricsService.TryIncreaseConnectionsCountAsync(httpRequestEntity.Id, token);
+                            await _hostMetricsService.IncreaseConnectionsCountAsync(resolvedHostKey, httpRequestEntity.Id, token);
+                        }
 
                         // Initialize connection for first request to host (OPTIONS pre-flight)
-                        var optionsTiming = await _connectionInitService.InitializeConnectionAsync(
-                            httpClient,
+                        var optionsTiming = _ownsHttpClient && preview == null ? await _connectionInitService.InitializeConnectionAsync(
+                            client,
                             httpRequestMessage,
                             _logger,
-                            linkedCts.Token);
+                            linkedCts.Token) : new ConnectionTiming(0, 0, 0, false, true);
 
                         //Start the http Request
                         timeToHeadersWatch.Start();
-                        var responseMessage = await httpClient.SendAsync(httpRequestMessage, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
+                        using var responseMessage = await client.SendAsync(httpRequestMessage, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
                         timeToHeadersWatch.Stop();
 
                         // Extract connection timing: use OPTIONS timing if available, otherwise extract from actual request
@@ -238,14 +268,14 @@ namespace LPS.Infrastructure.LPSClients
 
                         //Read the Response and total time spent to read the data represented as timespan
                         // Received bytes (iteration + host) are reported per-chunk inside ProcessResponseAsync
-                        (HttpResponse.SetupCommand command, double _, downStreamTime) = (await _responseProcessingService.ProcessResponseAsync(responseMessage, httpRequestEntity, cacheResponse, SessionId, resolvedHostKey, linkedCts.Token));
+                        (HttpResponse.SetupCommand command, double _, downStreamTime) = (await _responseProcessingService.ProcessResponseAsync(responseMessage, httpRequestEntity, cacheResponse, SessionId, resolvedHostKey, linkedCts.Token, preview));
                         HttpResponse.SetupCommand responseCommand = command;
 
 
                         #region Capture Response
                         if (captureResponse)
                         {
-                            var key = $"{httpRequestEntity.Capture.To }-{ (httpRequestEntity.Capture.MakeGlobal != true ? this.SessionId : string.Empty)}";
+                            var key = $"{httpRequestEntity.Capture.To}-{(httpRequestEntity.Capture.MakeGlobal != true ? this.SessionId : string.Empty)}";
                             var lockHandle = httpRequestEntity.CaptureEveryResponse
                                 ? await _variablelocker.LockAsync(key, token)
                                 : await _variablelocker.LockOrNullAsync(key, 0, token);
@@ -314,7 +344,9 @@ namespace LPS.Infrastructure.LPSClients
                                              .WithBody(bodyVariableHolder)
                                              .WithStatusCode(responseMessage.StatusCode)
                                              .WithStatusReason(responseMessage.ReasonPhrase)
-                                             .WithHeaders(responseMessage.Headers.ToDictionary())
+                                             .WithHeaders(responseMessage.Headers.Concat(responseMessage.Content.Headers)
+                                                 .GroupBy(header => header.Key, StringComparer.OrdinalIgnoreCase)
+                                                 .ToDictionary(group => group.Key, group => group.SelectMany(header => header.Value)))
                                              .UpdateAsync(token);
 
 
@@ -341,79 +373,84 @@ namespace LPS.Infrastructure.LPSClients
                         #endregion
 
                         // Download Html Embdedded Resources, conditonally
-                        (bool hasDownloaded, htmlDownloadTime) = await TryDownloadHtmlResourcesAsync(responseCommand, httpRequestEntity, httpClient, resolvedHostKey, linkedCts.Token);
+                        (bool hasDownloaded, htmlDownloadTime) = await TryDownloadHtmlResourcesAsync(responseCommand, httpRequestEntity, client, resolvedHostKey, linkedCts.Token);
                         // Total time includes connection establishment (DNS/TCP/TLS) + TTFB + Download + HTML resources
                         var connectionTime = TimeSpan.FromMilliseconds(dnsResolutionTime + tcpHandshakeTime + tlsHandshakeTime);
                         responseCommand.TotalTime = timeToHeadersWatch.Elapsed + htmlDownloadTime + downStreamTime + connectionTime;
                         lpsHttpResponse = new HttpResponse(responseCommand, _logger, _runtimeOperationIdProvider);
                         lpsHttpResponse.SetHttpRequest(httpRequestEntity);
 
-                        //Update Response Break Down Metrics
-                        await _metricsService.TryUpdateResponseMetricsAsync(httpRequestEntity.Id, responseCommand, linkedCts.Token);
-                        await _hostMetricsService.UpdateResponseAsync(resolvedHostKey, httpRequestEntity.Id, responseCommand, linkedCts.Token);
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, linkedCts.Token); // RENAMED
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, linkedCts.Token);
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TotalTime, responseCommand.TotalTime.TotalMilliseconds, linkedCts.Token);
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TotalTime, responseCommand.TotalTime.TotalMilliseconds, linkedCts.Token);
-
-                        // Update TCP, TLS, Upload (Sending), TTFB, and Waiting Time metrics
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, linkedCts.Token);
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, linkedCts.Token);
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, linkedCts.Token);
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, linkedCts.Token);
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.SendingTime, uploadTime, linkedCts.Token); // RENAMED
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.SendingTime, uploadTime, linkedCts.Token);
-                        var ttfb = timeToHeadersWatch.Elapsed.TotalMilliseconds + dnsResolutionTime + tcpHandshakeTime + tlsHandshakeTime;
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TimeToFirstByte, ttfb, linkedCts.Token);
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TimeToFirstByte, ttfb, linkedCts.Token);
-
-                        // Calculate and update Waiting Time (TTFB - DNS - TCP - TLS - Upload)
                         double waitingTime = Math.Max(0, timeToHeadersWatch.Elapsed.TotalMilliseconds - uploadTime);
-                        await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.WaitingTime, waitingTime, linkedCts.Token);
-                        await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.WaitingTime, waitingTime, linkedCts.Token);
-
-                        // Extract and update Server Time from response header (if configured)
-                        if (ServerTimingParser.TryParse(responseMessage.Headers, _serverTimeHeader, _serverTimeFormat, out var serverTimeBreakdown))
+                        if (preview == null && _metricsService != null && _hostMetricsService != null)
                         {
-                            // Always report the total server time
-                            if (serverTimeBreakdown.Total > 0)
+                            //Update Response Break Down Metrics
+                            await _metricsService.TryUpdateResponseMetricsAsync(httpRequestEntity.Id, responseCommand, linkedCts.Token);
+                            await _hostMetricsService.UpdateResponseAsync(resolvedHostKey, httpRequestEntity.Id, responseCommand, linkedCts.Token);
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, linkedCts.Token); // RENAMED
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, linkedCts.Token);
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TotalTime, responseCommand.TotalTime.TotalMilliseconds, linkedCts.Token);
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TotalTime, responseCommand.TotalTime.TotalMilliseconds, linkedCts.Token);
+
+                            // Update TCP, TLS, Upload (Sending), TTFB, and Waiting Time metrics
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, linkedCts.Token);
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, linkedCts.Token);
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, linkedCts.Token);
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, linkedCts.Token);
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.SendingTime, uploadTime, linkedCts.Token); // RENAMED
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.SendingTime, uploadTime, linkedCts.Token);
+                            var ttfb = timeToHeadersWatch.Elapsed.TotalMilliseconds + dnsResolutionTime + tcpHandshakeTime + tlsHandshakeTime;
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TimeToFirstByte, ttfb, linkedCts.Token);
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.TimeToFirstByte, ttfb, linkedCts.Token);
+
+                            // Calculate and update Waiting Time (TTFB - DNS - TCP - TLS - Upload)
+                            await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.WaitingTime, waitingTime, linkedCts.Token);
+                            await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.WaitingTime, waitingTime, linkedCts.Token);
+
+                            // Extract and update Server Time from response header (if configured)
+                            if (ServerTimingParser.TryParse(responseMessage.Headers, _serverTimeHeader, _serverTimeFormat, out var serverTimeBreakdown))
                             {
-                                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTime, serverTimeBreakdown.Total, linkedCts.Token);
-                                await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTime, serverTimeBreakdown.Total, linkedCts.Token);
+                                // Always report the total server time
+                                if (serverTimeBreakdown.Total > 0)
+                                {
+                                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTime, serverTimeBreakdown.Total, linkedCts.Token);
+                                    await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTime, serverTimeBreakdown.Total, linkedCts.Token);
+                                }
+
+                                // Report breakdown metrics if available (from Server-Timing header)
+                                if (serverTimeBreakdown.DB > 0)
+                                {
+                                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTimeDB, serverTimeBreakdown.DB, linkedCts.Token);
+                                    await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTimeDB, serverTimeBreakdown.DB, linkedCts.Token);
+                                }
+                                if (serverTimeBreakdown.Cache > 0)
+                                {
+                                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTimeCache, serverTimeBreakdown.Cache, linkedCts.Token);
+                                    await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTimeCache, serverTimeBreakdown.Cache, linkedCts.Token);
+                                }
+                                if (serverTimeBreakdown.App > 0)
+                                {
+                                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTimeApp, serverTimeBreakdown.App, linkedCts.Token);
+                                    await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTimeApp, serverTimeBreakdown.App, linkedCts.Token);
+                                }
                             }
-                            
-                            // Report breakdown metrics if available (from Server-Timing header)
-                            if (serverTimeBreakdown.DB > 0)
-                            {
-                                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTimeDB, serverTimeBreakdown.DB, linkedCts.Token);
-                                await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTimeDB, serverTimeBreakdown.DB, linkedCts.Token);
-                            }
-                            if (serverTimeBreakdown.Cache > 0)
-                            {
-                                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTimeCache, serverTimeBreakdown.Cache, linkedCts.Token);
-                                await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTimeCache, serverTimeBreakdown.Cache, linkedCts.Token);
-                            }
-                            if (serverTimeBreakdown.App > 0)
-                            {
-                                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ServerTimeApp, serverTimeBreakdown.App, linkedCts.Token);
-                                await _hostMetricsService.UpdateDurationAsync(resolvedHostKey, DurationMetricType.ServerTimeApp, serverTimeBreakdown.App, linkedCts.Token);
-                            }
+
+                            //Update Throughput Metrics
+                            await _metricsService.TryDecreaseConnectionsCountAsync(httpRequestEntity.Id, linkedCts.Token);
+                            await _hostMetricsService.DecreaseConnectionsCountAsync(resolvedHostKey, linkedCts.Token);
                         }
-
                         await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Client: {SessionId} - Request ID: {httpRequestEntity.Id} {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\\n\\tTotal Time: {responseCommand?.TotalTime.TotalMilliseconds} MS\\n\\tTTFB: {timeToHeadersWatch.Elapsed.TotalMilliseconds} MS\\n\\tWaiting: {waitingTime} MS\\n\\tDNS Resolution: {dnsResolutionTime} MS\\n\\tTCP Handshake: {tcpHandshakeTime} MS\\n\\tTLS Handshake: {tlsHandshakeTime} MS\\n\\tSending: {uploadTime} MS\\n\\tStatus Code: {(int)responseMessage?.StatusCode} Reason: {responseMessage?.ReasonPhrase}\\n\\tResponse Body: {responseCommand?.LocationToResponse}\\n\\tResponse Headers: {responseMessage?.Headers}{responseMessage?.Content?.Headers}", LPSLoggingLevel.Verbose, token);
-
-                        //Update Throughput Metrics
-                        await _metricsService.TryDecreaseConnectionsCountAsync(httpRequestEntity.Id, linkedCts.Token);
-                        await _hostMetricsService.DecreaseConnectionsCountAsync(resolvedHostKey, linkedCts.Token);
                     }
                 }
             }
             catch (Exception ex)
             {
-                //Decrease Connections On Failure
-                await _metricsService.TryDecreaseConnectionsCountAsync(httpRequestEntity.Id, token);
-                if (hostKey != null)
-                    await _hostMetricsService.DecreaseConnectionsCountAsync(hostKey.Value, token);
+                if (preview == null && _metricsService != null && _hostMetricsService != null)
+                {
+                    //Decrease Connections On Failure
+                    await _metricsService.TryDecreaseConnectionsCountAsync(httpRequestEntity.Id, token);
+                    if (hostKey != null)
+                        await _hostMetricsService.DecreaseConnectionsCountAsync(hostKey.Value, token);
+                }
 
                 HttpResponse.SetupCommand lpsResponseCommand = new()
                 {
@@ -427,32 +464,35 @@ namespace LPS.Infrastructure.LPSClients
 
                 lpsHttpResponse = new HttpResponse(lpsResponseCommand, _logger, _runtimeOperationIdProvider);
                 lpsHttpResponse.SetHttpRequest(httpRequestEntity);
-                await _metricsService.TryUpdateResponseMetricsAsync(httpRequestEntity.Id, lpsResponseCommand, token);
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateResponseAsync(hostKey.Value, httpRequestEntity.Id, lpsResponseCommand, token);
-                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, token); // RENAMED
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, token);
-                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TotalTime, lpsResponseCommand.TotalTime.TotalMilliseconds, token);
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.TotalTime, lpsResponseCommand.TotalTime.TotalMilliseconds, token);
+                if (preview == null && _metricsService != null && _hostMetricsService != null)
+                {
+                    await _metricsService.TryUpdateResponseMetricsAsync(httpRequestEntity.Id, lpsResponseCommand, token);
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateResponseAsync(hostKey.Value, httpRequestEntity.Id, lpsResponseCommand, token);
+                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, token); // RENAMED
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.ReceivingTime, downStreamTime.TotalMilliseconds, token);
+                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TotalTime, lpsResponseCommand.TotalTime.TotalMilliseconds, token);
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.TotalTime, lpsResponseCommand.TotalTime.TotalMilliseconds, token);
 
-                // Update TCP, TLS, Sending, and Waiting metrics even on failure
-                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, token);
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, token);
-                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, token);
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, token);
-                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.SendingTime, uploadTime, token); // RENAMED
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.SendingTime, uploadTime, token);
+                    // Update TCP, TLS, Sending, and Waiting metrics even on failure
+                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, token);
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.TCPHandshakeTime, tcpHandshakeTime, token);
+                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, token);
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.TLSHandshakeTime, tlsHandshakeTime, token);
+                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.SendingTime, uploadTime, token); // RENAMED
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.SendingTime, uploadTime, token);
 
-                // Calculate and update Waiting Time even on failure
-                double waitingTime = Math.Max(0, timeToHeadersWatch.Elapsed.TotalMilliseconds - dnsResolutionTime - tcpHandshakeTime - tlsHandshakeTime - uploadTime);
-                await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.WaitingTime, waitingTime, token);
-                if (hostKey != null)
-                    await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.WaitingTime, waitingTime, token);
+                    // Calculate and update Waiting Time even on failure
+                    double waitingTime = Math.Max(0, timeToHeadersWatch.Elapsed.TotalMilliseconds - dnsResolutionTime - tcpHandshakeTime - tlsHandshakeTime - uploadTime);
+                    await _metricsService.TryUpdateDurationMetricAsync(httpRequestEntity.Id, DurationMetricType.WaitingTime, waitingTime, token);
+                    if (hostKey != null)
+                        await _hostMetricsService.UpdateDurationAsync(hostKey.Value, DurationMetricType.WaitingTime, waitingTime, token);
+                }
 
                 if (ex.Message.Contains("socket") || ex.Message.Contains("buffer") || ex.InnerException != null && (ex.InnerException.Message.Contains("socket") || ex.InnerException.Message.Contains("buffer")))
                 {
@@ -462,7 +502,18 @@ namespace LPS.Infrastructure.LPSClients
                 await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Client: {SessionId} - Request ID: {httpRequestEntity.Id} {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\n\t The request failed with the following exception  {(ex.InnerException != null ? ex.InnerException.Message : string.Empty)} \n\t  {ex.Message} \n  {ex.StackTrace}", LPSLoggingLevel.Error, token);
                 throw;
             }
+            finally
+            {
+                httpRequestMessage?.Dispose();
+                clientCertificate?.Dispose();
+            }
             return lpsHttpResponse;
+        }
+
+        public void Dispose()
+        {
+            if (_ownsHttpClient)
+                httpClient.Dispose();
         }
 
         private HttpContent WrapWithProgressContentAsync(HttpRequest request, HttpContent content, HttpRequestMessage httpRequestMessage, HostKey hostKey, CancellationToken token)

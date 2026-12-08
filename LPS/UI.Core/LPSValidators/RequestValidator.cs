@@ -120,6 +120,10 @@ namespace LPS.UI.Core.LPSValidators
                 })
                 .WithMessage("'Save Response' must be 'true', 'false', or a placeholder starting with '$'");
 
+            RuleFor(dto => dto.CaptureEveryResponse)
+                .Must(value => string.IsNullOrWhiteSpace(value) || value.StartsWith("$") || bool.TryParse(value, out _))
+                .WithMessage("'CaptureEveryResponse' must be 'true', 'false', or a placeholder starting with '$'");
+
             RuleFor(dto => dto.DownloadHtmlEmbeddedResources)
                 .Must(downloadHtmlEmbeddedResources =>
                 {

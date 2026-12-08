@@ -106,8 +106,6 @@ namespace LPS.Domain
             if (ordered.Select(request => request.Id).Distinct().Count() != ordered.Length)
                 throw new InvalidLPSEntityException($"Requests in iteration '{Name}' require distinct identities.");
             HttpRequests = Array.AsReadOnly(ordered);
-            foreach (var request in ordered)
-                request.CaptureEveryResponse = true;
             HttpRequest = ordered[0];
             BaseUrl = baseUrl;
             IsRequestSequence = true;

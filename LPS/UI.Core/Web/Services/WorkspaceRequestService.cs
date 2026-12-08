@@ -2,107 +2,204 @@ using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using LPS.Domain.LPSSession;
+using AutoMapper;
+using FluentValidation;
+using LPS.AutoMapper;
+using LPS.Domain.Common.Interfaces;
+using LPS.Domain.LPSFlow.LPSHandlers;
+using LPS.Domain.LPSRequest.LPSHttpRequest;
+using LPS.Infrastructure.Caching;
+using LPS.Infrastructure.Logger;
 using LPS.Infrastructure.LPSClients;
 using LPS.Infrastructure.LPSClients.Certificates;
 using LPS.Infrastructure.LPSClients.HeaderServices;
 using LPS.Infrastructure.LPSClients.MessageServices;
+using LPS.Infrastructure.LPSClients.ResponseService;
+using LPS.Infrastructure.LPSClients.SampleResponseServices;
+using LPS.Infrastructure.LPSClients.SessionManager;
+using LPS.Infrastructure.LPSClients.URLServices;
+using LPS.Infrastructure.PlaceHolderService;
+using LPS.Infrastructure.PlaceHolderService.Methods;
+using LPS.Infrastructure.VariableServices.GlobalVariableManager;
 using LPS.UI.Common.DTOs;
-using LPS.UI.Core.Build.Services;
 using LPS.UI.Core.Web.Models;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
+using DomainLogger = LPS.Domain.Common.Interfaces.ILogger;
+using DomainRequest = LPS.Domain.HttpRequest;
 
 namespace LPS.UI.Core.Web.Services;
 
-public sealed class WorkspaceRequestService(HttpClient client, IWorkspaceSettingsService settings) : IWorkspaceRequestService
+public sealed class WorkspaceRequestService(
+    HttpClient client,
+    IWorkspaceSettingsService settings,
+    ILogger<WorkspaceRequestService> diagnostics) : IWorkspaceRequestService, IWorkspaceSequenceRequestService
 {
     private const int MaximumBodyBytes = 1024 * 1024;
 
     public async Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (!Uri.TryCreate(request.URL, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+        RejectExecutionExpressions(request);
+        return (await SendRequestsAsync([request], null, token))[0];
+    }
+
+    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(HttpIterationDto iteration, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(iteration);
+        if (iteration.HttpRequests == null)
+            throw new ArgumentException("Choose an ordered iteration to test a sequence.");
+        if (!string.IsNullOrWhiteSpace(iteration.SkipIf) || iteration.Before?.Count > 0 || iteration.After?.Count > 0)
+            throw new ArgumentException("Use Run test for retries, conditions, and before/after expressions.");
+        foreach (var request in iteration.HttpRequests)
+            if (request != null) RejectExecutionExpressions(request);
+        var validation = new LPSValidators.IterationValidator(iteration).Validate();
+        if (!validation.IsValid)
+            throw new ValidationException(validation.Errors);
+        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, token);
+    }
+
+    private async Task<IReadOnlyList<WorkspaceRequestResult>> SendRequestsAsync(
+        IReadOnlyList<HttpRequestDto> requests, string? baseUrl, CancellationToken token)
+    {
+        var logger = new PreviewLogger(diagnostics);
+        var operation = new RuntimeOperationIdProvider();
+        var sessions = new SessionManager(operation, logger);
+        var variables = new VariableManager(operation, logger);
+        var processor = new PlaceholderProcessor(Array.Empty<IPlaceholderMethod>(), sessions, variables, operation, logger);
+        var resolver = new PlaceholderResolverService(new PreviewPlaceholderProcessor(processor, token), operation, logger);
+        using var memory = new MemoryCache(new MemoryCacheOptions());
+        var bodies = new MemoryCacheService<string>(memory);
+        var httpSettings = (await settings.GetAsync(token)).Settings.HttpClient;
+        var defaults = HttpClientConfiguration.GetDefaultInstance();
+        var config = new HttpClientConfiguration(defaults.PooledConnectionLifetime, defaults.PooledConnectionIdleTimeout,
+            defaults.MaxConnectionsPerServer, client.Timeout, httpSettings?.HeaderValidationMode ?? defaults.HeaderMode,
+            httpSettings?.AllowHostOverride ?? defaults.AllowHostOverride);
+        var messages = new MessageService(new HttpHeadersService(config, resolver), logger, operation,
+            new MemoryCacheService<long>(memory), resolver);
+        var sanitization = new UrlSanitizationService();
+        var responses = new ResponseProcessingService(bodies, logger, operation,
+            new ResponsePersistenceFactory(operation, logger, bodies, sanitization), null, sanitization, null);
+        using var engine = new HttpClientService(config, logger, operation, bodies,
+            new MemoryCacheService<IHttpResponseVariableHolder>(memory), sessions, messages, null, null,
+            responses, variables, resolver, client);
+        var mapper = new MapperConfiguration(configuration =>
+            configuration.AddProfile(new DtoToCommandProfile(resolver, engine.SessionId)),
+            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance).CreateMapper();
+        var results = new List<WorkspaceRequestResult>();
+        try
+        {
+            foreach (var draft in requests)
+            {
+                token.ThrowIfCancellationRequested();
+                draft.DeepCopy(out var copy);
+                var sequenceUrl = baseUrl == null && RequestSequenceUrl.IsAbsolute(copy.URL)
+                    ? null : new RequestSequenceUrl(baseUrl, copy.URL);
+                copy.URL = sequenceUrl?.Url ?? copy.URL;
+                copy.HttpMethod = await resolver.ResolvePlaceholdersAsync<string>(copy.HttpMethod, engine.SessionId, token);
+                copy.HttpVersion = await resolver.ResolvePlaceholdersAsync<string>(copy.HttpVersion, engine.SessionId, token);
+                if (string.IsNullOrWhiteSpace(copy.HttpMethod))
+                    throw new ArgumentException("Choose a supported HTTP method.");
+                if (!MessageService.SupportsContent(copy.HttpMethod)) copy.Payload = null;
+                // Preview sends the chosen page, not its embedded resources or saved-response files.
+                copy.SaveResponse = "false";
+                copy.DownloadHtmlEmbeddedResources = "false";
+                var request = BuildRequest(copy, sequenceUrl, mapper, logger, operation);
+                ValidatePreviewRequest(request);
+                using var certificate = LoadCertificate(request);
+                using var certificateClient = certificate == null ? null
+                    : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
+                var started = Stopwatch.GetTimestamp();
+                HttpResponsePreview preview;
+                try
+                {
+                    preview = await engine.SendPreviewAsync(request, MaximumBodyBytes, token, certificateClient);
+                }
+                catch (NotSupportedException exception)
+                {
+                    throw new ArgumentException(exception.Message, exception);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    throw new TimeoutException("The API request timed out.");
+                }
+                results.Add(await FormatPreviewAsync(preview, Stopwatch.GetElapsedTime(started).TotalMilliseconds, token));
+            }
+            return results;
+        }
+        finally
+        {
+            sessions.CleanupSession(engine.SessionId);
+        }
+    }
+
+    private static DomainRequest BuildRequest(HttpRequestDto copy, RequestSequenceUrl? sequenceUrl,
+        IMapper mapper, DomainLogger logger, IRuntimeOperationIdProvider operation)
+    {
+        try
+        {
+            var command = mapper.Map<DomainRequest.SetupCommand>(copy, options =>
+            {
+                if (sequenceUrl != null) options.Items[nameof(DomainRequest.SetupCommand.SequenceUrl)] = sequenceUrl;
+            });
+            command.SequenceUrl = sequenceUrl;
+            var request = new DomainRequest(command, logger, operation);
+            if (!request.IsValid)
+                throw new ArgumentException(string.Join(" ", command.ValidationErrors.Values.SelectMany(errors => errors)));
+            if (copy.Capture != null)
+            {
+                var captureCommand = mapper.Map<CaptureHandler.SetupCommand>(copy.Capture);
+                var capture = new CaptureHandler(captureCommand, logger, operation);
+                if (!capture.IsValid)
+                    throw new ArgumentException(string.Join(" ", captureCommand.ValidationErrors.Values.SelectMany(errors => errors)));
+                request.SetCapture(capture);
+            }
+            return request;
+        }
+        catch (AutoMapperMappingException exception)
+        {
+            var cause = exception.GetBaseException();
+            if (cause is OperationCanceledException)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cause).Throw();
+            throw new ArgumentException(cause.Message, exception);
+        }
+    }
+
+    private static void ValidatePreviewRequest(DomainRequest request)
+    {
+        if (!Uri.TryCreate(request.Url.Url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
             throw new ArgumentException("Enter an absolute HTTP or HTTPS request URL.");
-        var method = request.HttpMethod?.ToUpperInvariant();
-        if (method is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE" or "HEAD" or "OPTIONS"))
+        if (request.HttpMethod?.ToUpperInvariant() is not ("GET" or "POST" or "PUT" or "PATCH" or "DELETE" or "HEAD" or "OPTIONS"))
             throw new ArgumentException("Choose a supported HTTP method.");
         if (request.HttpVersion is not ("1.1" or "2.0"))
             throw new ArgumentException("Choose HTTP 1.1 or 2.0.");
         if (!string.IsNullOrWhiteSpace(request.ClientCertificatePath) && uri.Scheme != "https")
             throw new ArgumentException("Client certificate authentication requires an HTTPS request URL.");
-
-        using var message = MessageService.CreateRequestMessage(request.URL, method, request.HttpVersion,
-            string.Equals(request.SupportH2C, "true", StringComparison.OrdinalIgnoreCase));
-        if (MessageService.SupportsContent(method) && request.Payload != null)
-        {
-            try
-            {
-                message.Content = PayloadContentFactory.Create(await PayloadLoader.LoadAsync(request.Payload, token));
-            }
-            catch (IOException exception)
-            {
-                throw new ArgumentException("The payload file could not be read. Choose the file again or check its local path.", exception);
-            }
-            catch (UnauthorizedAccessException exception)
-            {
-                throw new ArgumentException("The payload file could not be read. Check its access permissions.", exception);
-            }
-        }
-        var httpSettings = (await settings.GetAsync(token)).Settings.HttpClient;
-        var defaults = HttpClientConfiguration.GetDefaultInstance();
-        try
-        {
-            foreach (var header in request.HttpHeaders ?? [])
-                HttpHeadersService.ApplyHeader(message, header.Key, header.Value,
-                    httpSettings?.HeaderValidationMode ?? defaults.HeaderMode,
-                    httpSettings?.AllowHostOverride ?? defaults.AllowHostOverride);
-        }
-        catch (NotSupportedException exception)
-        {
-            throw new ArgumentException(exception.Message, exception);
-        }
-
-        using var certificate = LoadCertificate(request);
-        // Do not reuse TLS connections across requests with different client identities.
-        using var certificateClient = certificate == null ? null : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
-        var sender = certificateClient ?? client;
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
-        cancellation.CancelAfter(client.Timeout);
-        var started = Stopwatch.GetTimestamp();
-        try
-        {
-            using var response = await sender.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-            var buffer = new byte[MaximumBodyBytes + 1];
-            var received = 0;
-            while (received < buffer.Length)
-            {
-                var count = await stream.ReadAsync(buffer.AsMemory(received), cancellation.Token);
-                if (count == 0) break;
-                received += count;
-            }
-            var length = Math.Min(received, MaximumBodyBytes);
-            var contentType = response.Content.Headers.ContentType;
-            var mediaType = contentType?.MediaType;
-            var text = mediaType == null || mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
-                || mediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
-                || mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase)
-                || mediaType is "application/javascript" or "application/x-www-form-urlencoded";
-            using var content = new ByteArrayContent(buffer, 0, length);
-            content.Headers.ContentType = contentType;
-            var body = text ? await content.ReadAsStringAsync(cancellation.Token) : Convert.ToBase64String(buffer, 0, length);
-            var headers = response.Headers.Concat(response.Content.Headers)
-                .GroupBy(header => header.Key, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(group => group.Key, group => group.SelectMany(header => header.Value).ToArray(), StringComparer.OrdinalIgnoreCase);
-            return new WorkspaceRequestResult((int)response.StatusCode, response.ReasonPhrase ?? "", response.Version.ToString(),
-                headers, body, text ? "text" : "base64", length, received > MaximumBodyBytes, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        {
-            throw new TimeoutException("The API request timed out.");
-        }
     }
 
-    private static X509Certificate2? LoadCertificate(HttpRequestDto request)
+    private static void RejectExecutionExpressions(HttpRequestDto request)
+    {
+        if (request.Retry != null || !string.IsNullOrWhiteSpace(request.SkipIf) || request.Before?.Count > 0 || request.After?.Count > 0)
+            throw new ArgumentException("Test API sends each page once. Use Run test for retries, conditions, and before/after expressions.");
+    }
+
+    private static async Task<WorkspaceRequestResult> FormatPreviewAsync(HttpResponsePreview preview, double elapsed, CancellationToken token)
+    {
+        using var content = new ByteArrayContent(preview.Body);
+        if (preview.Headers.TryGetValue("Content-Type", out var types))
+            content.Headers.TryAddWithoutValidation("Content-Type", types);
+        var mediaType = content.Headers.ContentType?.MediaType;
+        var text = mediaType == null || mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
+            || mediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
+            || mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase)
+            || mediaType is "application/javascript" or "application/x-www-form-urlencoded";
+        var body = text ? await content.ReadAsStringAsync(token) : Convert.ToBase64String(preview.Body);
+        return new((int)preview.Response.StatusCode, preview.Response.StatusMessage ?? "", preview.HttpVersion.ToString(),
+            preview.Headers, body, text ? "text" : "base64", preview.Body.Length, preview.Truncated, elapsed,
+            text ? Convert.ToBase64String(preview.Body) : null);
+    }
+
+    private static X509Certificate2? LoadCertificate(DomainRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.ClientCertificatePath)) return null;
         X509Certificate2 certificate;
@@ -137,4 +234,43 @@ public sealed class WorkspaceRequestService(HttpClient client, IWorkspaceSetting
         AutomaticDecompression = DecompressionMethods.All,
         SslOptions = new() { ClientCertificates = new X509CertificateCollection { certificate } }
     };
+
+    private sealed class PreviewPlaceholderProcessor(IPlaceholderProcessor inner, CancellationToken operationToken) : IPlaceholderProcessor
+    {
+        public async Task<string> ProcessPlaceholderAsync(string placeholder, string sessionId, CancellationToken token)
+        {
+            token = token.CanBeCanceled ? token : operationToken;
+            token.ThrowIfCancellationRequested();
+            if (placeholder.EndsWith(")", StringComparison.Ordinal))
+                throw new ArgumentException("Use Run test for placeholder expressions and plan variables.");
+            var resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
+            if (resolved?.Contains("${", StringComparison.Ordinal) == true)
+                throw new ArgumentException("A binding is unresolved. Capture its value in a preceding page, or use Run test for plan variables and expressions.");
+            return resolved;
+        }
+    }
+
+    private sealed class PreviewLogger(Microsoft.Extensions.Logging.ILogger diagnostics) : DomainLogger
+    {
+        public void Log(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
+            => Log(message, level, token);
+        public void Log(string message, LPSLoggingLevel level, CancellationToken token = default)
+            => diagnostics.Log(level switch
+            {
+                LPSLoggingLevel.Verbose => LogLevel.Debug,
+                LPSLoggingLevel.Information => LogLevel.Information,
+                LPSLoggingLevel.Warning => LogLevel.Warning,
+                LPSLoggingLevel.Error => LogLevel.Error,
+                _ => LogLevel.Critical
+            }, "{Message}", message);
+        public Task LogAsync(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
+        {
+            Log(eventId, message, level, token);
+            return Task.CompletedTask;
+        }
+        public Task LogAsync(string message, LPSLoggingLevel level, CancellationToken token = default)
+            => LogAsync("", message, level, token);
+        public void Flush() { }
+        public Task FlushAsync() => Task.CompletedTask;
+    }
 }

@@ -28,17 +28,17 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
         ILogger logger,
         IRuntimeOperationIdProvider runtimeOperationIdProvider,
         IResponsePersistenceFactory responsePersistenceFactory,
-        IMetricsService metricsService, IUrlSanitizationService urlSanitizationService,
-        IHostMetricsService hostMetricsService) : IResponseProcessingService
+        IMetricsService? metricsService, IUrlSanitizationService urlSanitizationService,
+        IHostMetricsService? hostMetricsService) : IResponseProcessingService
     {
         private readonly ICacheService<string> _memoryCacheService = memoryCacheService;
         private static readonly ArrayPool<byte> _bufferPool = ArrayPool<byte>.Shared;
         private readonly IResponsePersistenceFactory _responsePersistenceFactory = responsePersistenceFactory;
         private readonly ILogger _logger = logger;
         private readonly IRuntimeOperationIdProvider _runtimeOperationIdProvider = runtimeOperationIdProvider;
-        private readonly IMetricsService _metricsService = metricsService;
+        private readonly IMetricsService? _metricsService = metricsService;
         private readonly IUrlSanitizationService _urlSanitizationService = urlSanitizationService;
-        private readonly IHostMetricsService _hostMetricsService = hostMetricsService;
+        private readonly IHostMetricsService? _hostMetricsService = hostMetricsService;
         private static readonly AsyncKeyedLocker<string> _locker = new();
         public async Task<(HttpResponse.SetupCommand command, double dataReceivedSize, TimeSpan streamTime)> ProcessResponseAsync(
             HttpResponseMessage responseMessage,
@@ -46,7 +46,8 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
             bool cacheResponse,
             string sessionId,
             HostKey hostKey,
-            CancellationToken token)
+            CancellationToken token,
+            ResponseBodyPreview? preview = null)
         {
             Stopwatch streamStopwatch = Stopwatch.StartNew();
             Stopwatch downStreamWatch = Stopwatch.StartNew();
@@ -60,6 +61,14 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
                 if (responseMessage.Content == null)
                 {
                     throw new InvalidOperationException("Response content is null.");
+                }
+                if (preview != null)
+                {
+                    preview.HttpVersion = responseMessage.Version;
+                    preview.Headers = responseMessage.Headers.Concat(responseMessage.Content.Headers)
+                        .GroupBy(header => header.Key, StringComparer.OrdinalIgnoreCase)
+                        .ToDictionary(group => group.Key, group => group.SelectMany(header => header.Value).ToArray(),
+                            StringComparer.OrdinalIgnoreCase);
                 }
                 var statusLine = $"HTTP/{responseMessage.Version} {(int)responseMessage.StatusCode} {responseMessage.ReasonPhrase}\r\n";
                 transferredSize = Encoding.UTF8.GetByteCount(statusLine);
@@ -97,11 +106,17 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
                         int bytesRead;
                         streamStopwatch.Restart();
                         downStreamWatch.Restart();
-                        while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(0, buffer.Length), token)) > 0)
+                        while ((bytesRead = await contentStream.ReadAsync(buffer.AsMemory(0,
+                            preview != null && memoryStream == null && responsePersistence == null
+                                ? Math.Min(buffer.Length, preview.RemainingBytes) : buffer.Length), token)) > 0)
                         {
                             transferredSize += bytesRead;
-                            await _metricsService.TryUpdateDataReceivedAsync(httpRequest.Id, bytesRead, token);
-                            await _hostMetricsService.UpdateDataReceivedAsync(hostKey, bytesRead, token);
+                            if (preview == null && _metricsService != null && _hostMetricsService != null)
+                            {
+                                await _metricsService.TryUpdateDataReceivedAsync(httpRequest.Id, bytesRead, token);
+                                await _hostMetricsService.UpdateDataReceivedAsync(hostKey, bytesRead, token);
+                            }
+                            preview?.Append(buffer.AsSpan(0, bytesRead));
 
                             // Write to memoryStream for caching
                             if (memoryStream != null)
@@ -118,6 +133,8 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
                             streamStopwatch.Restart();
                             // Get the response file path if available
                             locationToResponse = responsePersistence?.ResponseFilePath;
+                            if (preview?.Truncated == true && memoryStream == null && responsePersistence == null)
+                                break;
                         }
                         downStreamWatch.Stop();
                         // Cache the content once fully read
@@ -159,9 +176,15 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
                     HttpRequestId = httpRequest.Id,
                 }, transferredSize, downStreamWatch.Elapsed);
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Error in ProcessResponseAsync: {ex.Message}", LPSLoggingLevel.Error, token);     
+                await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Error in ProcessResponseAsync: {ex.Message}", LPSLoggingLevel.Error, token);
+                if (preview != null)
+                    throw;
                 return (new HttpResponse.SetupCommand
                 {
                     StatusCode = 0,

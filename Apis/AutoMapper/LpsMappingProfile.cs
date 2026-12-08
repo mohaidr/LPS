@@ -80,6 +80,7 @@ namespace Apis.AutoMapper
                 .ForMember(d => d.HttpHeaders, m => m.MapFrom(s => s.HttpHeaders))
                 .ForMember(d => d.DownloadHtmlEmbeddedResources, m => m.MapFrom(s => s.DownloadHtmlEmbeddedResources.ToString().ToLower()))
                 .ForMember(d => d.SaveResponse, m => m.MapFrom(s => s.SaveResponse.ToString().ToLower()))
+                .ForMember(d => d.CaptureEveryResponse, m => m.MapFrom(s => s.CaptureEveryResponse.ToString().ToLowerInvariant()))
                 .ForMember(d => d.SupportH2C, m => m.MapFrom(s => s.SupportH2C.ToString().ToLower()))
                 .ForMember(d => d.ClientCertificatePath, m => m.MapFrom(s => s.ClientCertificatePath))
                 .ForMember(d => d.ClientCertificatePassword, m => m.MapFrom(s => s.ClientCertificatePassword))

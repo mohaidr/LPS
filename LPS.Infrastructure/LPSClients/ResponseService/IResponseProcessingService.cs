@@ -18,6 +18,7 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
             bool cacheResponse,
             string sessionId,
             HostKey hostKey,
-            CancellationToken token);
+            CancellationToken token,
+            ResponseBodyPreview? preview = null);
     }
 }

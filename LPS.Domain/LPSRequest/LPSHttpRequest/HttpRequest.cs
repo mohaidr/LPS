@@ -93,7 +93,7 @@ namespace LPS.Domain
         public string? ClientCertificatePassword { get; protected set; }
 
         public CaptureHandler? Capture { get; protected set; }
-        public bool CaptureEveryResponse { get; internal set; }
+        public bool CaptureEveryResponse { get; protected set; } = true;
         //TODO: ReadHandler To Be Implemented 
     }
 }

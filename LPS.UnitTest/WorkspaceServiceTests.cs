@@ -79,7 +79,7 @@ public class WorkspaceServiceTests : IDisposable
         var settings = new Mock<IWorkspaceSettingsService>();
         settings.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings(), false));
-        return new WorkspaceRequestService(client, settings.Object);
+        return new WorkspaceRequestService(client, settings.Object, NullLogger<WorkspaceRequestService>.Instance);
     }
 
     private static DomainHttpRequest MapEngineRequest(HttpRequestDto request, IPlaceholderResolverService resolver, RequestSequenceUrl? sequenceUrl = null)
@@ -451,7 +451,7 @@ public class WorkspaceServiceTests : IDisposable
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
         using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = new WorkspaceRequestService(client, settings.Object);
+        var service = new WorkspaceRequestService(client, settings.Object, NullLogger<WorkspaceRequestService>.Instance);
         var request = new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Draft"] = "yes" } };
         await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
@@ -532,6 +532,7 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(new[] { "received" }, result.Headers["X-Reply"]);
         Assert.Contains("application/json", result.Headers["Content-Type"][0]);
         Assert.Equal("text", result.BodyEncoding);
+        Assert.Equal(Encoding.UTF8.GetBytes(result.Body), Convert.FromBase64String(result.BodyBase64!));
         Assert.False(result.Truncated);
         Assert.True(result.ElapsedMilliseconds >= 0);
         Assert.Equal("{\"message\":\"draft\"}", request.Payload.Raw);
@@ -571,7 +572,31 @@ public class WorkspaceServiceTests : IDisposable
         Assert.True(result.Truncated);
         Assert.Equal(1024 * 1024, result.BodyBytes);
         Assert.Equal("base64", result.BodyEncoding);
+        Assert.Null(result.BodyBase64);
         Assert.Equal(bytes.Take(1024 * 1024), Convert.FromBase64String(result.Body));
+    }
+
+    [Theory]
+    [InlineData("utf-16")]
+    [InlineData("iso-8859-1")]
+    public async Task Request_TextPreviewAlsoReturnsOriginalBytesAsBase64(string charset)
+    {
+        const string text = "caf\u00e9";
+        var bytes = Encoding.GetEncoding(charset).GetBytes(text);
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() =>
+            {
+                var content = new ByteArrayContent(bytes);
+                content.Headers.ContentType = new("text/plain") { CharSet = charset };
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            });
+        using var client = new HttpClient(handler.Object);
+        var result = await CreateRequestService(client).SendAsync(
+            new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, CancellationToken.None);
+        Assert.Equal("text", result.BodyEncoding);
+        Assert.Equal(text, result.Body);
+        Assert.Equal(bytes, Convert.FromBase64String(result.BodyBase64!));
     }
 
     [Fact]
@@ -1032,6 +1057,7 @@ public class WorkspaceServiceTests : IDisposable
             Expression = "${Metrics.Main.Request.Throughput.RPS} <= 40", GracePeriod = "00:00:10"
         }];
         iteration.HttpRequest.SkipIf = "${Login.StatusCode} = 401";
+        iteration.HttpRequest.CaptureEveryResponse = "false";
         iteration.HttpRequest.Capture = new() { To = "Login", As = "Json", MakeGlobal = "false" };
         iteration.HttpRequest.Before = ["$prepareRequest()"];
         iteration.HttpRequest.After = ["$afterRequest()"];
@@ -1357,7 +1383,7 @@ public class WorkspaceServiceTests : IDisposable
         iteration.BaseUrl = "https://example.com/api";
         iteration.HttpRequests = new List<HttpRequestDto>
         {
-            new() { Name = "Login", URL = "/login", HttpMethod = "POST", Capture = new() { To = "Login", As = "Json" } },
+            new() { Name = "Login", URL = "/login", HttpMethod = "POST", CaptureEveryResponse = "false", Capture = new() { To = "Login", As = "Json" } },
             new() { Name = "Cart", URL = "/cart", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" } }
         };
         var service = new WorkspacePlanService(Options);
@@ -1367,7 +1393,9 @@ public class WorkspaceServiceTests : IDisposable
         var result = reloaded.Plan.Rounds[0].Iterations[0];
         Assert.Null(result.HttpRequest);
         Assert.Equal(new[] { "/login", "/cart" }, result.HttpRequests!.Select(request => request.URL));
+        Assert.Equal("false", result.HttpRequests[0].CaptureEveryResponse);
         result.DeepCopy(out var copy);
+        Assert.Equal("false", copy.HttpRequests![0].CaptureEveryResponse);
         copy.HttpRequests![1].HttpHeaders["Authorization"] = "changed";
         Assert.Equal("Bearer ${Login.Body.token}", result.HttpRequests[1].HttpHeaders["Authorization"]);
         Assert.Equal("https://example.com/api/login",
@@ -1419,15 +1447,18 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task OrderedPages_PreviewUsesCapturedResponsesAndDoesNotMutateDraft()
     {
-        var requests = new List<HttpRequestDto>();
-        var sender = new Mock<IWorkspaceRequestService>();
-        sender.Setup(service => service.SendAsync(It.IsAny<HttpRequestDto>(), It.IsAny<CancellationToken>()))
-            .Returns<HttpRequestDto, CancellationToken>((request, token) =>
+        var requests = new List<(string Url, string? Authorization)>();
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((request, token) =>
             {
-                requests.Add(request);
-                return Task.FromResult(new WorkspaceRequestResult(200, "OK", "1.1",
-                    new Dictionary<string, string[]> { ["Content-Type"] = new[] { "application/json" } },
-                    "{\"token\":\"captured-token\",\"next\":\"https://receipts.example/receipt\"}", "text", 67, false, 1));
+                requests.Add((request.RequestUri!.AbsoluteUri,
+                    request.Headers.TryGetValues("Authorization", out var values) ? values.Single() : null));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"token\":\"captured-token\",\"next\":\"https://receipts.example/receipt\"}",
+                        Encoding.UTF8, "application/json")
+                });
             });
         var iteration = new HttpIterationDto
         {
@@ -1439,14 +1470,90 @@ public class WorkspaceServiceTests : IDisposable
                 new() { URL = "${Cart.Body.next}", HttpMethod = "GET", HttpVersion = "1.1" }
             }
         };
-        var service = new WorkspaceSequenceRequestService(sender.Object, NullLogger<WorkspaceSequenceRequestService>.Instance);
+        using var client = new HttpClient(handler.Object);
+        var service = CreateRequestService(client);
 
         var results = await service.SendAsync(iteration, CancellationToken.None);
 
         Assert.Equal(3, results.Count);
-        Assert.Equal(new[] { "https://example.com/login", "https://shop.example/cart", "https://receipts.example/receipt" }, requests.Select(request => request.URL));
-        Assert.Equal("Bearer captured-token", requests[1].HttpHeaders["Authorization"]);
+        Assert.Equal(new[] { "https://example.com/login", "https://shop.example/cart", "https://receipts.example/receipt" }, requests.Select(request => request.Url));
+        Assert.Equal("Bearer captured-token", requests[1].Authorization);
         Assert.Equal("Bearer ${Login.Body.token}", iteration.HttpRequests[1].HttpHeaders["Authorization"]);
+    }
+
+    [Theory]
+    [InlineData("false", false)]
+    [InlineData("true", true)]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    public void CaptureFreshness_MappingAndSequenceSetupPreserveTheConfiguredValue(string? configured, bool expected)
+    {
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string value, string session, CancellationToken token) => value);
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<bool>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string value, string session, CancellationToken token) => bool.TryParse(value, out var result) && result);
+        var request = MapEngineRequest(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", CaptureEveryResponse = configured!
+        }, resolver.Object);
+        var iteration = new LPS.Domain.HttpIteration(new LPS.Domain.HttpIteration.SetupCommand
+        {
+            Name = "Capture freshness", Mode = LPS.Domain.Domain.Common.Enums.IterationMode.R, RequestCount = 1
+        }, Mock.Of<LPS.Domain.Domain.Common.Interfaces.IExpressionEvaluator>(),
+            Mock.Of<LPS.Domain.Common.Interfaces.ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+        iteration.SetHttpRequest(request);
+        Assert.Equal(expected, iteration.HttpRequest.CaptureEveryResponse);
+        iteration.SetHttpRequests([request], null);
+        Assert.Equal(expected, iteration.HttpRequests[0].CaptureEveryResponse);
+        Assert.Equal(expected, Assert.IsType<DomainHttpRequest>(request.Clone()).CaptureEveryResponse);
+        Assert.Equal(expected, Assert.IsType<LPS.Domain.HttpIteration>(iteration.Clone()).HttpRequests[0].CaptureEveryResponse);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrderedPages_ConcurrentPreviewsKeepSessionAndGlobalCapturesIsolated(bool global)
+    {
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived = 0;
+        var replies = new ConcurrentDictionary<string, string>();
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                var user = request.RequestUri!.Segments[1].TrimEnd('/');
+                if (request.RequestUri.AbsolutePath.EndsWith("/login"))
+                {
+                    if (Interlocked.Increment(ref arrived) == 2) ready.SetResult();
+                    await ready.Task.WaitAsync(token);
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($"{{\"token\":\"{user}\"}}", Encoding.UTF8, "application/json")
+                    };
+                }
+                replies[user] = request.Headers.GetValues("Authorization").Single();
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object);
+        var service = CreateRequestService(client);
+        HttpIterationDto sequence(string user) => new()
+        {
+            Name = "Sequence", HttpRequest = null, BaseUrl = $"https://example.test/{user}",
+            HttpRequests =
+            [
+                new() { URL = "/login", HttpMethod = "GET", Capture = new() { To = "Login", As = "Json", MakeGlobal = global.ToString() } },
+                new() { URL = "/check", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" } }
+            ]
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await Task.WhenAll(service.SendAsync(sequence("first"), timeout.Token), service.SendAsync(sequence("second"), timeout.Token));
+        Assert.Equal("Bearer first", replies["first"]);
+        Assert.Equal("Bearer second", replies["second"]);
+        await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test/check", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "${Login.Body.token}" }
+        }, timeout.Token));
     }
 
     private static PlanDto CreatePlan() => new()

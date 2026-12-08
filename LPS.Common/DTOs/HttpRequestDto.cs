@@ -23,6 +23,7 @@ namespace LPS.UI.Common.DTOs
             HttpHeaders = [];
             HttpVersion = "2.0";
             SupportH2C = "false";
+            CaptureEveryResponse = "true";
             Before = [];
             After = [];
         }
@@ -105,6 +106,9 @@ namespace LPS.UI.Common.DTOs
         // Whether to save the response (supports placeholders)
         public string SaveResponse { get; set; }
 
+        [DefaultValue("true")]
+        public string CaptureEveryResponse { get; set; }
+
         // Whether to support H2C (HTTP/2 over cleartext) (supports placeholders)
         [DefaultValue("false")]
         public string SupportH2C { get; set; }
@@ -149,6 +153,7 @@ namespace LPS.UI.Common.DTOs
                 Payload = this.Payload.CloneObject(),
                 DownloadHtmlEmbeddedResources = this.DownloadHtmlEmbeddedResources,
                 SaveResponse = this.SaveResponse,
+                CaptureEveryResponse = this.CaptureEveryResponse,
                 SupportH2C = this.SupportH2C,
                 ClientCertificatePath = this.ClientCertificatePath,
                 ClientCertificatePassword = this.ClientCertificatePassword,
