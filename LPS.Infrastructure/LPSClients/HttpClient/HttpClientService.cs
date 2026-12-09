@@ -114,50 +114,62 @@ namespace LPS.Infrastructure.LPSClients
                         // Measure TCP connect time using resolved IP address
                         var tcpStopwatch = Stopwatch.StartNew();
                         var socket = new Socket(addresses[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-                        await socket.ConnectAsync(addresses[0], context.DnsEndPoint.Port, cancellationToken);
-                        tcpStopwatch.Stop();
-
-                        // Store TCP handshake time in request options
-                        context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TcpHandshakeTime"), tcpStopwatch.Elapsed.TotalMilliseconds);
-
-                        var netStream = new NetworkStream(socket, ownsSocket: true);
-
-                        // Decide TLS only for HTTPS
-                        bool isHttps =
-                            string.Equals(context.InitialRequestMessage?.RequestUri?.Scheme,
-                                          Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-                            || context.DnsEndPoint.Port == 443;
-
-                        if (!isHttps)
+                        IDisposable connection = socket;
+                        try
                         {
-                            // HTTP: no TLS, so TLS time is 0
-                            context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), 0.0);
-                            return netStream;
+                            await socket.ConnectAsync(addresses[0], context.DnsEndPoint.Port, cancellationToken);
+                            tcpStopwatch.Stop();
+
+                            // Store TCP handshake time in request options
+                            context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TcpHandshakeTime"), tcpStopwatch.Elapsed.TotalMilliseconds);
+
+                            var netStream = new NetworkStream(socket, ownsSocket: true);
+                            connection = netStream;
+
+                            // Decide TLS only for HTTPS
+                            bool isHttps =
+                                string.Equals(context.InitialRequestMessage?.RequestUri?.Scheme,
+                                              Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                                || context.DnsEndPoint.Port == 443;
+
+                            if (!isHttps)
+                            {
+                                // HTTP: no TLS, so TLS time is 0
+                                context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), 0.0);
+                                return netStream;
+                            }
+
+                            // HTTPS: Measure TLS handshake time
+                            var tlsStopwatch = Stopwatch.StartNew();
+                            var ssl = new SslStream(netStream, leaveInnerStreamOpen: false,
+                                                    userCertificateValidationCallback: (_, __, ___, ____) => true);
+                            connection = ssl;
+                            var sslOptions = new SslClientAuthenticationOptions
+                            {
+                                TargetHost = context.DnsEndPoint.Host
+                            };
+
+                            // Check if client certificate was provided in request options
+                            if (context.InitialRequestMessage.Options.TryGetValue(
+                                new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), out var clientCert))
+                            {
+                                sslOptions.ClientCertificates = new X509CertificateCollection { clientCert };
+                            }
+
+                            await ssl.AuthenticateAsClientAsync(sslOptions, cancellationToken);
+                            tlsStopwatch.Stop();
+
+                            // Store TLS handshake time in request options
+                            context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), tlsStopwatch.Elapsed.TotalMilliseconds);
+
+                            return ssl;
                         }
-
-                        // HTTPS: Measure TLS handshake time
-                        var tlsStopwatch = Stopwatch.StartNew();
-                        var ssl = new SslStream(netStream, leaveInnerStreamOpen: false,
-                                                userCertificateValidationCallback: (_, __, ___, ____) => true);
-                        var sslOptions = new SslClientAuthenticationOptions
+                        catch
                         {
-                            TargetHost = context.DnsEndPoint.Host
-                        };
-
-                        // Check if client certificate was provided in request options
-                        if (context.InitialRequestMessage.Options.TryGetValue(
-                            new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), out var clientCert))
-                        {
-                            sslOptions.ClientCertificates = new X509CertificateCollection { clientCert };
+                            // The outermost stream owns the inner stream and socket until returned to the handler.
+                            connection.Dispose();
+                            throw;
                         }
-
-                        await ssl.AuthenticateAsClientAsync(sslOptions, cancellationToken);
-                        tlsStopwatch.Stop();
-
-                        // Store TLS handshake time in request options
-                        context.InitialRequestMessage.Options.Set(new HttpRequestOptionsKey<double>("TlsHandshakeTime"), tlsStopwatch.Elapsed.TotalMilliseconds);
-
-                        return ssl;
                     }
                 };
                 httpClient = new HttpClient(socketsHandler)
