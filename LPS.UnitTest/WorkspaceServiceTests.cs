@@ -1179,6 +1179,74 @@ public class WorkspaceServiceTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.StopAsync(id, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData("logs/lpslog.log")]
+    [InlineData("diagnostics/custom.log")]
+    [InlineData(null)]
+    public async Task Runs_LogDownloadStreamsTheConfiguredEngineLog(string? configuredPath)
+    {
+        var id = Guid.NewGuid();
+        var directory = Path.Combine(_directory, "runs", id.ToString());
+        Directory.CreateDirectory(directory);
+        var run = new WorkspaceRun(id, Guid.NewGuid(), "Logged run", "Completed",
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 0, 8009, CreatePlan());
+        await File.WriteAllTextAsync(Path.Combine(directory, "run.json"),
+            JsonSerializer.Serialize(run, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"),
+            JsonSerializer.Serialize(new { LPSAppSettings = new { FileLogger = new { LogFilePath = configuredPath } } }));
+        var path = Path.Combine(directory, configuredPath ?? Path.Combine("logs", "lps-logs.log"));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, "Full engine log, not stdout.");
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+
+        var result = await new WorkspaceRunsController(service).Log(id, CancellationToken.None);
+
+        Assert.Equal($"lps-{id}.log", result.FileDownloadName);
+        Assert.Equal("text/plain; charset=utf-8", result.ContentType);
+        using var reader = new StreamReader(Assert.IsType<FileStream>(result.FileStream));
+        Assert.Equal("Full engine log, not stdout.", await reader.ReadToEndAsync());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task Runs_LogDownloadReportsMissingOrDisabledLogs(bool disabled, bool createLog)
+    {
+        var id = Guid.NewGuid();
+        var directory = Path.Combine(_directory, "runs", id.ToString());
+        Directory.CreateDirectory(directory);
+        var run = new WorkspaceRun(id, Guid.NewGuid(), "No log", "Cancelled",
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 1, 8009, CreatePlan());
+        await File.WriteAllTextAsync(Path.Combine(directory, "run.json"),
+            JsonSerializer.Serialize(run, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"),
+            JsonSerializer.Serialize(new { LPSAppSettings = new { FileLogger = new { LogFilePath = "lps.log", DisableFileLogging = disabled } } }));
+        if (createLog) await File.WriteAllTextAsync(Path.Combine(directory, "lps.log"), "Not this run's output.");
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+
+        var error = await Assert.ThrowsAsync<KeyNotFoundException>(() => service.OpenLogAsync(id, CancellationToken.None));
+        Assert.Contains(disabled ? "disabled" : "No LPS log", error.Message);
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => service.OpenLogAsync(Guid.NewGuid(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Runs_LogDownloadDoesNotServeFilesOutsideTheRun()
+    {
+        var id = Guid.NewGuid();
+        var directory = Path.Combine(_directory, "runs", id.ToString());
+        Directory.CreateDirectory(directory);
+        var run = new WorkspaceRun(id, Guid.NewGuid(), "External log", "Completed",
+            DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, 0, 8009, CreatePlan());
+        await File.WriteAllTextAsync(Path.Combine(directory, "run.json"),
+            JsonSerializer.Serialize(run, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"),
+            JsonSerializer.Serialize(new { LPSAppSettings = new { FileLogger = new { LogFilePath = "../other-run.log" } } }));
+        await File.WriteAllTextAsync(Path.Combine(_directory, "runs", "other-run.log"), "External file");
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.OpenLogAsync(id, CancellationToken.None));
+    }
+
     [Fact]
     public async Task Runs_RejectUnavailableRunnerWithoutCreatingRun()
     {
@@ -1289,6 +1357,7 @@ public class WorkspaceServiceTests : IDisposable
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
             var started = await runs.StartAsync(saved.Id, timeout.Token, roundNames);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => runs.OpenLogAsync(started.Id, timeout.Token));
             WorkspaceRunDetails details;
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
             do

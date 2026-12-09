@@ -1,0 +1,14 @@
+@host = http://127.0.0.1:8010
+@runId = 49ec7f50-1292-4231-aef2-f135e6574010
+
+### Download a finished run's full engine log. Replace runId with a retained run.
+GET {{host}}/api/workspace/runs/{{runId}}/log
+X-LPS-Workspace: 1
+
+### An unknown run returns 404.
+GET {{host}}/api/workspace/runs/00000000-0000-0000-0000-000000000000/log
+X-LPS-Workspace: 1
+
+### An active run returns 409 until finalization finishes.
+GET {{host}}/api/workspace/runs/{{runId}}/log
+X-LPS-Workspace: 1

@@ -52,19 +52,29 @@ public sealed class HostMetricsAggregatorTests
         queue.Setup(value => value.TryEnqueue(It.IsAny<HostCumulativeMetricsSnapshot>()))
             .Callback<HostCumulativeMetricsSnapshot>(snapshot => published = snapshot).Returns(true);
         var hostKey = new HostKey("https", "example.com", 443);
-        var status = EntityExecutionStatus.Ongoing;
+        var status = EntityExecutionStatus.NotStarted;
         var tracker = new HostExecutionStatusTracker(null);
         tracker.Track(hostKey, Guid.NewGuid(), () => status);
         using var aggregator = new HostMetricsAggregator(hostKey);
         using var collector = new HostCumulativeMetricsCollector(aggregator, queue.Object, coordinator.Object, tracker);
         Assert.Null(collector.LatestSnapshot);
 
+        await push!();
+        var pending = collector.LatestSnapshot;
+        Assert.Same(published, pending);
+        Assert.Equal("NotStarted", pending!.ExecutionStatus);
+        Assert.False(pending.IsFinal);
+        Assert.Equal(0, pending.Throughput.RequestsCount);
+
+        status = EntityExecutionStatus.Ongoing;
         await aggregator.IncreaseConnectionsCountAsync(CancellationToken.None);
         await aggregator.UpdateDurationAsync(DurationMetricType.TotalTime, 100, CancellationToken.None);
         await push!();
         var first = collector.LatestSnapshot;
         Assert.Same(published, first);
-        Assert.False(first!.IsFinal);
+        Assert.Equal("Ongoing", first!.ExecutionStatus);
+        Assert.False(first.IsFinal);
+        Assert.Equal("NotStarted", pending.ExecutionStatus);
 
         await aggregator.IncreaseConnectionsCountAsync(CancellationToken.None);
         await aggregator.UpdateDurationAsync(DurationMetricType.TotalTime, 200, CancellationToken.None);
@@ -91,6 +101,70 @@ public sealed class HostMetricsAggregatorTests
             failed: 5);
 
         Assert.Equal(10, cumulative.RequestsPerSecond);
+    }
+
+    [Fact]
+    public async Task WindowedCollector_PublishesNotStartedUntilItsIterationBegins()
+    {
+        Func<Task>? close = null;
+        var coordinator = new Mock<IWindowedMetricsCoordinator>();
+        coordinator.SetupAdd(value => value.OnWindowClosed += It.IsAny<Func<Task>>())
+            .Callback<Func<Task>>(handler => close = handler);
+        HostWindowedMetricsSnapshot? published = null;
+        var queue = new Mock<IHostWindowedMetricsQueue>();
+        queue.Setup(value => value.TryEnqueue(It.IsAny<HostWindowedMetricsSnapshot>()))
+            .Callback<HostWindowedMetricsSnapshot>(snapshot => published = snapshot).Returns(true);
+        var hostKey = new HostKey("https", "example.com", 443);
+        var status = EntityExecutionStatus.NotStarted;
+        var tracker = new HostExecutionStatusTracker(null);
+        tracker.Track(hostKey, Guid.NewGuid(), () => status);
+        using var aggregator = new HostMetricsAggregator(hostKey);
+        using var collector = new HostWindowedMetricsCollector(aggregator, queue.Object, coordinator.Object, tracker);
+
+        await close!();
+
+        Assert.Equal("NotStarted", published!.ExecutionStatus);
+        Assert.False(published.IsFinal);
+        Assert.Equal(0, published.Throughput.RequestsCount);
+
+        status = EntityExecutionStatus.Ongoing;
+        await aggregator.IncreaseConnectionsCountAsync(CancellationToken.None);
+        await close!();
+
+        Assert.Equal("Ongoing", published.ExecutionStatus);
+        Assert.False(published.IsFinal);
+        Assert.Equal(1, published.Throughput.RequestsCount);
+
+        status = EntityExecutionStatus.Success;
+        await close!();
+
+        Assert.Equal("Completed", published.ExecutionStatus);
+        Assert.True(published.IsFinal);
+    }
+
+    [Fact]
+    public void HostStatus_IsNotStartedOnlyWhileAllItsIterationsHaveNotStarted()
+    {
+        var firstStatus = EntityExecutionStatus.NotStarted;
+        var secondStatus = EntityExecutionStatus.NotStarted;
+        var hostKey = new HostKey("https", "example.com", 443);
+        var tracker = new HostExecutionStatusTracker(null);
+        tracker.Track(hostKey, Guid.NewGuid(), () => firstStatus);
+        tracker.Track(hostKey, Guid.NewGuid(), () => secondStatus);
+
+        Assert.Equal(HostExecutionStatus.NotStarted, tracker.GetStatus(hostKey));
+
+        firstStatus = EntityExecutionStatus.Scheduled;
+        Assert.Equal(HostExecutionStatus.Ongoing, tracker.GetStatus(hostKey));
+
+        firstStatus = EntityExecutionStatus.Ongoing;
+        Assert.Equal(HostExecutionStatus.Ongoing, tracker.GetStatus(hostKey));
+
+        firstStatus = EntityExecutionStatus.Success;
+        Assert.Equal(HostExecutionStatus.Ongoing, tracker.GetStatus(hostKey));
+
+        secondStatus = EntityExecutionStatus.Failed;
+        Assert.Equal(HostExecutionStatus.Completed, tracker.GetStatus(hostKey));
     }
 
     [Fact]

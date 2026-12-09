@@ -75,6 +75,41 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
         return new WorkspaceRunDetails(run, logs.OrderBy(line => line, StringComparer.Ordinal).TakeLast(300).ToArray(), metrics);
     }
 
+    public async Task<Stream> OpenLogAsync(Guid id, CancellationToken token)
+    {
+        var run = await ReadRunAsync(id, token);
+        if (IsActive(run.State))
+            throw new InvalidOperationException("The LPS log is available to download after the run finishes finalizing.");
+
+        var directory = Path.GetFullPath(RunDirectory(id));
+        var settingsPath = Path.Combine(directory, "settings.json");
+        if (!File.Exists(settingsPath))
+            throw new KeyNotFoundException("The saved log configuration is unavailable for this run.");
+        using var settings = JsonDocument.Parse(await File.ReadAllTextAsync(settingsPath, token));
+        var logger = settings.RootElement.GetProperty("LPSAppSettings").GetProperty("FileLogger");
+        if (logger.TryGetProperty("DisableFileLogging", out var disabled) && disabled.ValueKind == JsonValueKind.True)
+            throw new KeyNotFoundException("File logging was disabled for this run.");
+        var configuredPath = logger.TryGetProperty("LogFilePath", out var configured) ? configured.GetString() : null;
+        var path = Path.GetFullPath(string.IsNullOrWhiteSpace(configuredPath)
+            ? Path.Combine("logs", "lps-logs.log") : configuredPath, directory);
+        if (!path.StartsWith(directory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("This run's LPS log is stored outside its run directory. Open the configured log file locally.");
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                bufferSize: 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (FileNotFoundException)
+        {
+            throw new KeyNotFoundException("No LPS log file is available for this run.");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw new KeyNotFoundException("No LPS log file is available for this run.");
+        }
+    }
+
     public async Task<WorkspaceRun> StartAsync(Guid planId, CancellationToken token, IReadOnlyList<string>? roundNames = null)
     {
         await _gate.WaitAsync(token);

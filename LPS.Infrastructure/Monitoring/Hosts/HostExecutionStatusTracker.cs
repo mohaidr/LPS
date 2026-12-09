@@ -53,6 +53,9 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 .Select(getStatus => getStatus())
                 .ToArray();
 
+            if (currentStatuses.All(status => status == EntityExecutionStatus.NotStarted))
+                return HostExecutionStatus.NotStarted;
+
             return currentStatuses.All(status => status.IsTerminal())
                 ? HostExecutionStatus.Completed
                 : HostExecutionStatus.Ongoing;
@@ -65,6 +68,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
     internal enum HostExecutionStatus
     {
         Ongoing,
-        Completed
+        Completed,
+        NotStarted
     }
 }

@@ -2,6 +2,7 @@
 using Spectre.Console;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -61,6 +62,7 @@ public sealed class WarmUpService : IWarmUpService
             {
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(t);
+                var elapsed = new Stopwatch();
 
                 try
                 {
@@ -71,36 +73,41 @@ public sealed class WarmUpService : IWarmUpService
                     };
                     AnsiConsole.MarkupLine($"[bold #d1d1d1]WarmUp request is being sent to {host}{path}[/]");
 
+                    elapsed.Start();
                     using var res = await _client.SendAsync(
                         req,
                         HttpCompletionOption.ResponseHeadersRead,
                         cts.Token);
+                    elapsed.Stop();
 
-                    AnsiConsole.MarkupLine($"[bold green]WarmUp request to {host}{path} completed with {(int)res.StatusCode} {res.StatusCode}[/]");
+                    var message = $"WarmUp request to {host}{path} completed with {(int)res.StatusCode} {res.StatusCode} (elapsed: {elapsed.Elapsed.TotalMilliseconds:F2} ms)";
+                    AnsiConsole.MarkupLine($"[bold green]{message}[/]");
 
                     // Note: not throwing on non-success; only exceptions flip the return to false.
                     await _logger.LogAsync(
-                        $"WarmUp request to {host}{path} completed with {(int)res.StatusCode} {res.StatusCode}",
+                        message,
                         LPSLoggingLevel.Verbose,
                         ct);
                 }
                 catch (OperationCanceledException oce) when (cts.IsCancellationRequested)
                 {
+                    elapsed.Stop();
                     hadAnyException = true;
-                    AnsiConsole.MarkupLine($"[bold red]WarmUp request to {host}{path} timed out after {t}. Exception: {oce.Message}[/]");
+                    AnsiConsole.MarkupLine($"[bold red]WarmUp request to {host}{path} timed out after {t} (elapsed: {elapsed.Elapsed.TotalMilliseconds:F2} ms). Exception: {oce.Message}[/]");
 
                     await _logger.LogAsync(
-                        $"WarmUp request to {host}{path} timed out after {t}. Exception: {oce}",
+                        $"WarmUp request to {host}{path} timed out after {t} (elapsed: {elapsed.Elapsed.TotalMilliseconds:F2} ms). Exception: {oce}",
                         LPSLoggingLevel.Error,
                         ct);
                 }
                 catch (Exception ex)
                 {
+                    elapsed.Stop();
                     hadAnyException = true;
-                    AnsiConsole.MarkupLine($"[bold red]WarmUp request to {host}{path} failed. Exception: {ex.Message}[/]");
+                    AnsiConsole.MarkupLine($"[bold red]WarmUp request to {host}{path} failed (elapsed: {elapsed.Elapsed.TotalMilliseconds:F2} ms). Exception: {ex.Message}[/]");
 
                     await _logger.LogAsync(
-                        $"WarmUp request to {host}{path} failed: {ex}",
+                        $"WarmUp request to {host}{path} failed (elapsed: {elapsed.Elapsed.TotalMilliseconds:F2} ms): {ex}",
                         LPSLoggingLevel.Error,
                         ct);
                 }
