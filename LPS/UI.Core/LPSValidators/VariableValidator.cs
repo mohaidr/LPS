@@ -17,8 +17,9 @@ namespace LPS.UI.Core.LPSValidators
                 .Matches("^[a-zA-Z0-9]+$")
                 .WithMessage("'Variable Name' must only contain letters and numbers.");
 
-            RuleFor(variable => variable.Name.ToLower())
-                .NotEqual("metrics").WithMessage("The 'Metrics' variable name is reserved");
+            RuleFor(variable => variable.Name)
+                .Must(name => !string.Equals(name, "metrics", StringComparison.OrdinalIgnoreCase))
+                .WithMessage("The 'Metrics' variable name is reserved");
 
             RuleFor(variable => variable.Value)
             .NotNull()

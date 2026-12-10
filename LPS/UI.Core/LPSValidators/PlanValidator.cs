@@ -52,11 +52,19 @@ namespace LPS.UI.Core.LPSValidators
                 });
 
             // Validation for Variables
+            RuleFor(dto => dto.Variables).NotNull();
             RuleForEach(dto => dto.Variables)
+                .NotNull()
                 .SetValidator(new VariableValidator());
 
             // Validation for Environments
+            RuleFor(dto => dto.Environments)
+                .NotNull()
+                .Must(environments => environments == null || environments.Where(env => env != null)
+                    .Select(env => env.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() == environments.Count)
+                .WithMessage("Environment names must be unique (case-insensitive).");
             RuleForEach(dto => dto.Environments)
+                .NotNull()
                 .SetValidator(new EnvironmentValidator());
         }
         private bool HaveUniqueRoundNames(IList<RoundDto> rounds)

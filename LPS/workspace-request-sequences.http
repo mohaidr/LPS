@@ -26,3 +26,71 @@ Content-Type: application/json
     }
   ]
 }
+
+### Preview unsaved globals and selected environment overrides (also accepts one page)
+POST {{baseUrl}}/api/workspace/requests/preview
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "variables": [
+    { "name": "Base", "value": "https://api.example.com", "as": "String", "regex": "" },
+    { "name": "Limit", "value": "10", "as": "Int", "regex": "" }
+  ],
+  "environments": [
+    { "name": "Development", "variables": [
+      { "name": "Base", "value": "https://dev-api.example.com", "as": "String", "regex": "" }
+    ] }
+  ],
+  "environmentName": "Development",
+  "iteration": {
+    "name": "Variable preview",
+    "baseUrl": "${Base}",
+    "httpRequest": null,
+    "httpRequests": [
+      {
+        "url": "/items?limit=${Limit}",
+        "httpMethod": "GET",
+        "httpVersion": "1.1",
+        "httpHeaders": { "X-Preview-Counter": "${counter(start=1, name=preview)}" }
+      }
+    ]
+  }
+}
+
+### Unknown environment: 400 validation problem; no request is sent
+POST {{baseUrl}}/api/workspace/requests/preview
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "environmentName": "Missing",
+  "iteration": {
+    "name": "Invalid environment", "httpRequest": null,
+    "httpRequests": [{ "url": "https://example.com", "httpMethod": "GET" }]
+  }
+}
+
+### Start a saved plan with the same environment selection (replace with an existing plan ID)
+POST {{baseUrl}}/api/workspace/runs
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "planId": "00000000-0000-0000-0000-000000000000",
+  "environmentName": "Development"
+}
+
+### Undefined definitions fail validation before any request is sent
+POST {{baseUrl}}/api/workspace/requests/preview
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "variables": [{ "name": "Base", "value": "${Missing}", "as": "String", "regex": "" }],
+  "iteration": {
+    "name": "Invalid variable preview",
+    "httpRequest": null,
+    "httpRequests": [{ "url": "${Base}/health", "httpMethod": "GET", "httpVersion": "1.1" }]
+  }
+}

@@ -57,24 +57,32 @@ namespace LPS.Infrastructure.PlaceHolderService
             string name = placeholder.Substring(0, i).Trim();
             string args = placeholder.Substring(i + 1, placeholder.Length - i - 2).Trim();
 
-            if (_methods.TryGetValue(name, out var method))
+            var method = FindMethodByNameOrAlias(name);
+            if (method != null)
             {
                 return await method.ExecuteAsync(args, sessionId, token);
             }
-            // alias support (e.g., datetime->timestamp, loopcounter && counter ->iterate)
-            if (string.Equals(name, "datetime", StringComparison.OrdinalIgnoreCase) && _methods.TryGetValue("timestamp", out var ts))
-                return await ts.ExecuteAsync(args, sessionId, token);
-            if ((string.Equals(name, "counter", StringComparison.OrdinalIgnoreCase) || string.Equals(name, "loopcounter", StringComparison.OrdinalIgnoreCase)) && _methods.TryGetValue("iterate", out var it))
-                return await it.ExecuteAsync(args, sessionId, token);
-            if (string.Equals(name, "set", StringComparison.OrdinalIgnoreCase) && _methods.TryGetValue("setvariable", out var sv))
-                return await sv.ExecuteAsync(args, sessionId, token);
-            if (string.Equals(name, "setif", StringComparison.OrdinalIgnoreCase) && _methods.TryGetValue("setvariableif", out var svi))
-                return await svi.ExecuteAsync(args, sessionId, token);
-            if (string.Equals(name, "avg", StringComparison.OrdinalIgnoreCase) && _methods.TryGetValue("average", out var avg))
-                return await avg.ExecuteAsync(args, sessionId, token);
 
             await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Unknown function '{name}'.", LPSLoggingLevel.Warning, token);
             return string.Empty;
+        }
+
+        public bool SupportsMethod(string name) => FindMethodByNameOrAlias(name) != null;
+
+        private IPlaceholderMethod? FindMethodByNameOrAlias(string name)
+        {
+            if (_methods.TryGetValue(name, out var method))
+                return method;
+            var canonical = name.ToLowerInvariant() switch
+            {
+                "datetime" => "timestamp",
+                "counter" or "loopcounter" => "iterate",
+                "set" => "setvariable",
+                "setif" => "setvariableif",
+                "avg" => "average",
+                _ => name
+            };
+            return _methods.GetValueOrDefault(canonical);
         }
 
         private async Task<string> ProcessVariableAsync(string placeholder, string sessionId, CancellationToken token)

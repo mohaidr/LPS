@@ -27,4 +27,14 @@ public sealed class WorkspaceRequestsController(IWorkspaceRequestService request
     [ProducesResponseType(typeof(ProblemDetails), 504)]
     public async Task<ActionResult<IReadOnlyList<WorkspaceRequestResult>>> Sequence(HttpIterationDto iteration, CancellationToken token)
         => Ok(await (sequences ?? throw new InvalidOperationException("Sequence preview is not configured.")).SendAsync(iteration, token));
+
+    /// <summary>Previews draft pages using globals and optional environment overrides with fresh method state.</summary>
+    [HttpPost("preview")]
+    [ProducesResponseType(typeof(IReadOnlyList<WorkspaceRequestResult>), 200)]
+    [ProducesResponseType(typeof(ProblemDetails), 400)]
+    [ProducesResponseType(typeof(ProblemDetails), 502)]
+    [ProducesResponseType(typeof(ProblemDetails), 504)]
+    public async Task<ActionResult<IReadOnlyList<WorkspaceRequestResult>>> Preview(WorkspaceRequestPreview preview, CancellationToken token)
+        => Ok(await (sequences ?? throw new InvalidOperationException("Request preview is not configured."))
+            .SendAsync(preview, token));
 }

@@ -110,7 +110,8 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
         }
     }
 
-    public async Task<WorkspaceRun> StartAsync(Guid planId, CancellationToken token, IReadOnlyList<string>? roundNames = null)
+    public async Task<WorkspaceRun> StartAsync(Guid planId, CancellationToken token, IReadOnlyList<string>? roundNames = null,
+        string? environmentName = null)
     {
         await _gate.WaitAsync(token);
         try
@@ -118,6 +119,7 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
             if (_process != null)
                 throw new InvalidOperationException("A run is already active. Stop it or wait for completion.");
             var saved = await _plans.GetAsync(planId, token);
+            var environment = WorkspaceEnvironmentSelection.Select(saved.Plan, environmentName);
             string[]? selectedRounds = null;
             if (roundNames != null)
             {
@@ -141,7 +143,8 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
             while (grpcPort == port)
                 grpcPort = GetAvailablePort();
             var settingsPath = await WriteSettingsAsync(directory, port, grpcPort, token);
-            var run = new WorkspaceRun(id, planId, saved.Plan.Name, "Preparing", DateTimeOffset.UtcNow, null, null, port, saved.Plan, selectedRounds);
+            var run = new WorkspaceRun(id, planId, saved.Plan.Name, "Preparing", DateTimeOffset.UtcNow, null, null, port,
+                saved.Plan, selectedRounds, environment?.Name);
             await SaveRunAsync(run, token);
 
             var start = new ProcessStartInfo
@@ -159,6 +162,8 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
             start.ArgumentList.Add(planPath);
             foreach (var roundName in selectedRounds ?? [])
                 start.ArgumentList.Add($"--roundname={roundName}");
+            if (environment != null)
+                start.ArgumentList.Add($"--environment={environment.Name}");
             start.Environment["LPS_SETTINGS_FILE"] = settingsPath;
             start.Environment["LPS_WORKSPACE_RUN"] = directory;
             start.Environment["NO_COLOR"] = "1";

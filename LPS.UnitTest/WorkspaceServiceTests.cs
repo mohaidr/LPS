@@ -1286,13 +1286,14 @@ public class WorkspaceServiceTests : IDisposable
         var planId = Guid.NewGuid();
         var names = new[] { "Round 1", "Round 2" };
         using var cancellation = new CancellationTokenSource();
+        const string environmentName = "Development";
         var run = new WorkspaceRun(Guid.NewGuid(), planId, "Test", "Preparing", DateTimeOffset.UtcNow,
-            null, null, 8009, CreatePlan(), names);
+            null, null, 8009, CreatePlan(), names, environmentName);
         var service = new Mock<IWorkspaceRunService>(MockBehavior.Strict);
-        service.Setup(value => value.StartAsync(planId, cancellation.Token, names)).ReturnsAsync(run);
+        service.Setup(value => value.StartAsync(planId, cancellation.Token, names, environmentName)).ReturnsAsync(run);
 
         var result = await new WorkspaceRunsController(service.Object).Start(
-            new StartWorkspaceRunRequest(planId, names), cancellation.Token);
+            new StartWorkspaceRunRequest(planId, names, environmentName), cancellation.Token);
 
         var created = Assert.IsType<CreatedAtActionResult>(result.Result);
         Assert.Equal(nameof(WorkspaceRunsController.Get), created.ActionName);
@@ -1319,6 +1320,7 @@ public class WorkspaceServiceTests : IDisposable
         target.Prefixes.Add($"http://127.0.0.1:{port}/");
         target.Start();
         var requests = new ConcurrentQueue<string>();
+        var environmentHeaders = new ConcurrentQueue<(string? Value, string? Fallback)>();
         var server = Task.Run(async () =>
         {
             try
@@ -1327,7 +1329,10 @@ public class WorkspaceServiceTests : IDisposable
                 {
                     var context = await target.GetContextAsync();
                     if (context.Request.Headers["X-Round-Scope-Test"] == "workload")
+                    {
                         requests.Enqueue(context.Request.Url!.AbsolutePath);
+                        environmentHeaders.Enqueue((context.Request.Headers["X-Environment-Value"], context.Request.Headers["X-Global-Fallback"]));
+                    }
                     context.Response.StatusCode = 200;
                     context.Response.Close();
                 }
@@ -1338,6 +1343,8 @@ public class WorkspaceServiceTests : IDisposable
         var options = Options with { RunnerAssemblyPath = typeof(WorkspaceRunService).Assembly.Location };
         var plans = new WorkspacePlanService(options);
         var plan = CreatePlan();
+        plan.Variables = [new() { Name = "Target", Value = "global" }, new() { Name = "Fallback", Value = "inherited" }];
+        plan.Environments = [new() { Name = "Local env & QA", Variables = [new() { Name = "Target", Value = "local" }] }];
         plan.Rounds = new[] { "First", "Second", "Third" }.Select(name => new RoundDto
         {
             Name = $"{name} round", NumberOfClients = "1", RunInParallel = "false",
@@ -1347,7 +1354,10 @@ public class WorkspaceServiceTests : IDisposable
                 HttpRequest = new HttpRequestDto
                 {
                     URL = $"http://127.0.0.1:{port}/{name.ToLowerInvariant()}/{index}", HttpMethod = "GET",
-                    HttpHeaders = new() { ["X-Round-Scope-Test"] = "workload" }
+                    HttpHeaders = new()
+                    {
+                        ["X-Round-Scope-Test"] = "workload", ["X-Environment-Value"] = "${Target}", ["X-Global-Fallback"] = "${Fallback}"
+                    }
                 }
             }).ToList()
         }).ToList();
@@ -1356,7 +1366,8 @@ public class WorkspaceServiceTests : IDisposable
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-            var started = await runs.StartAsync(saved.Id, timeout.Token, roundNames);
+            var environmentName = roundNames == null ? null : "local ENV & qa";
+            var started = await runs.StartAsync(saved.Id, timeout.Token, roundNames, environmentName);
             await Assert.ThrowsAsync<InvalidOperationException>(() => runs.OpenLogAsync(started.Id, timeout.Token));
             WorkspaceRunDetails details;
             using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
@@ -1370,10 +1381,19 @@ public class WorkspaceServiceTests : IDisposable
             var selected = plan.Rounds.Where(round => roundNames == null || roundNames.Contains(round.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
             Assert.Equal(selected.SelectMany(round => round.Iterations.Select(iteration => new Uri(iteration.HttpRequest.URL).AbsolutePath)), requests);
             Assert.Equal(roundNames == null ? null : selected.Select(round => round.Name).ToArray(), details.Run.RoundNames);
+            Assert.All(environmentHeaders, headers =>
+            {
+                Assert.Equal(environmentName == null ? "global" : "local", headers.Value);
+                Assert.Equal("inherited", headers.Fallback);
+            });
+            Assert.Equal(environmentName == null ? null : "Local env & QA", details.Run.EnvironmentName);
             Assert.Equal(3, details.Run.Plan.Rounds.Count);
             Assert.Equal(3, (await plans.GetAsync(saved.Id, timeout.Token)).Plan.Rounds.Count);
             var restored = await new WorkspaceRunService(plans, options, NullLogger<WorkspaceRunService>.Instance).GetAsync(started.Id, timeout.Token);
             Assert.Equal(details.Run.RoundNames, restored.Run.RoundNames);
+            Assert.Equal(details.Run.EnvironmentName, restored.Run.EnvironmentName);
+            Assert.Equal("global", restored.Run.Plan.Variables[0].Value);
+            Assert.Equal("local", restored.Run.Plan.Environments[0].Variables[0].Value);
         }
         finally
         {
@@ -1623,6 +1643,185 @@ public class WorkspaceServiceTests : IDisposable
         {
             URL = "https://example.test/check", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "${Login.Body.token}" }
         }, timeout.Token));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("dEv")]
+    public async Task Variables_PreviewsShareDefinitionsAndCapturesButResetCountersBetweenSends(string? environmentName)
+    {
+        var sent = new List<(string Url, string Authorization, string Counter, string Body)>();
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                sent.Add((request.RequestUri!.AbsoluteUri, request.Headers.GetValues("Authorization").Single(),
+                    request.Headers.GetValues("X-Counter").Single(),
+                    request.Content == null ? "" : await request.Content.ReadAsStringAsync(token)));
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"token\":\"captured\"}", Encoding.UTF8, "application/json")
+                };
+            });
+        var iteration = new HttpIterationDto
+        {
+            Name = "Variable preview", HttpRequest = null, BaseUrl = "${Base}",
+            HttpRequests =
+            [
+                new()
+                {
+                    URL = "/first", HttpMethod = "POST", HttpVersion = "1.1",
+                    HttpHeaders = new() { ["Authorization"] = "Bearer ${Token}", ["X-Counter"] = "${counter(start=7, name=preview)}" },
+                    Payload = new() { Type = 0, Raw = "${Count}" }, Capture = new() { To = "Login", As = "Json" }
+                },
+                new()
+                {
+                    URL = "${Next}", HttpMethod = "GET", HttpVersion = "1.1",
+                    HttpHeaders = new() { ["Authorization"] = "${Token}-${Login.Body.token}", ["X-Counter"] = "${counter(start=7, name=preview)}" }
+                }
+            ]
+        };
+        VariableDto[] variables =
+        [
+            new() { Name = "Base", Value = "https://example.test/api" },
+            new() { Name = "Token", Value = "shared" },
+            new() { Name = "Count", Value = "12", As = "Int" },
+            new() { Name = "Next", Value = "https://other.test/next" }
+        ];
+        EnvironmentDto[] environments =
+        [
+            new() { Name = "Dev", Variables =
+            [
+                new() { Name = "Base", Value = "https://dev.test/api" },
+                new() { Name = "Token", Value = "dev-token" },
+                new() { Name = "Count", Value = "24", As = "Int" }
+            ] }
+        ];
+        var preview = new WorkspaceRequestPreview(iteration, variables, environments, environmentName);
+        var original = JsonSerializer.Serialize(preview);
+        using var client = new HttpClient(handler.Object);
+        var service = CreateRequestService(client);
+
+        await service.SendAsync(preview, CancellationToken.None);
+        await service.SendAsync(preview, CancellationToken.None);
+
+        var tokenValue = environmentName == null ? "shared" : "dev-token";
+        Assert.Equal(new[] { environmentName == null ? "https://example.test/api/first" : "https://dev.test/api/first",
+            "https://other.test/next" }, sent.Take(2).Select(item => item.Url));
+        Assert.Equal(new[] { $"Bearer {tokenValue}", $"{tokenValue}-captured" }, sent.Take(2).Select(item => item.Authorization));
+        Assert.Equal(new[] { "7", "8", "7", "8" }, sent.Select(item => item.Counter));
+        Assert.Equal(environmentName == null ? "12" : "24", sent[0].Body);
+        Assert.Equal(original, JsonSerializer.Serialize(preview));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("Missing")]
+    public async Task Environments_UnknownSelectionsFailBeforePreviewOrRun(string name)
+    {
+        var plans = new WorkspacePlanService(Options);
+        var saved = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
+        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance);
+        var runFailure = await Assert.ThrowsAsync<ValidationException>(() =>
+            runs.StartAsync(saved.Id, CancellationToken.None, environmentName: name));
+        Assert.Contains(runFailure.Errors, failure => failure.PropertyName == "EnvironmentName");
+        Assert.Empty(await runs.ListAsync(CancellationToken.None));
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var previewFailure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(
+            new WorkspaceRequestPreview(new HttpIterationDto(), EnvironmentName: name), CancellationToken.None));
+        Assert.Contains(previewFailure.Errors, failure => failure.PropertyName == "EnvironmentName");
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("bad-name", "String", "literal", "Name")]
+    [InlineData("Count", "UnknownType", "literal", "As")]
+    [InlineData("Count", "Int", "not a number", "Value")]
+    [InlineData("Count", "String", "${Missing}", "Value")]
+    public async Task Environments_PreviewErrorsAddressTheEnvironmentVariable(string name, string type, string value, string field)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var preview = new WorkspaceRequestPreview(new HttpIterationDto
+        {
+            Name = "Preview", HttpRequest = null,
+            HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET" }]
+        }, Environments: [new() { Name = "Dev", Variables = [new() { Name = name, As = type, Value = value }] }],
+            EnvironmentName: "Dev");
+        var failure = await Assert.ThrowsAsync<ValidationException>(() =>
+            CreateRequestService(client).SendAsync(preview, CancellationToken.None));
+        Assert.Contains(failure.Errors, error => error.PropertyName == $"Environments[0].Variables[0].{field}");
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Environments_DuplicateNamesFailApplicationValidationForSavingAndPreview()
+    {
+        var plan = CreatePlan();
+        plan.Environments = [new() { Name = "Dev" }, new() { Name = "dev" }];
+        var failure = await Assert.ThrowsAsync<ValidationException>(() =>
+            new WorkspacePlanService(Options).SaveAsync(null, plan, CancellationToken.None));
+        Assert.Contains(failure.Errors, error => error.PropertyName == "Environments");
+        using var client = new HttpClient(new Mock<HttpMessageHandler>(MockBehavior.Strict).Object, disposeHandler: false);
+        failure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(
+            new WorkspaceRequestPreview(new HttpIterationDto(), Environments: plan.Environments.ToArray()), CancellationToken.None));
+        Assert.Contains(failure.Errors, error => error.PropertyName == "Environments");
+    }
+
+    [Theory]
+    [InlineData("bad-name", "String", "value", "Name")]
+    [InlineData(null, "String", "value", "Name")]
+    [InlineData("Metrics", "String", "value", "Name")]
+    [InlineData("Value", "UnknownType", "value", "As")]
+    [InlineData("Value", "Int", "not a number", "Value")]
+    [InlineData("Value", "Boolean", "not a boolean", "Value")]
+    [InlineData("Value", "String", "${Missing}", "Value")]
+    public async Task Variables_PreviewReusesValidationAndDoesNotSendInvalidDefinitions(
+        string? name, string type, string value, string field)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var iteration = new HttpIterationDto
+        {
+            Name = "Preview", HttpRequest = null,
+            HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET" }]
+        };
+
+        var error = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client)
+            .SendAsync(iteration, [new() { Name = name!, Value = value, As = type }], CancellationToken.None));
+
+        Assert.Contains(error.Errors, failure => failure.PropertyName == $"Variables[0].{field}");
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("${Missing}")]
+    [InlineData("${unknownMethod()}")]
+    [InlineData("${base64decode(value=not-base64)}")]
+    public async Task Variables_UnresolvedBindingsAndInvalidMethodsNeverSend(string binding)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        await Assert.ThrowsAsync<ArgumentException>(() => CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Value"] = binding }
+        }, CancellationToken.None));
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Variables_CircularDefinitionsFailBeforeSending()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(new HttpIterationDto
+        {
+            Name = "Preview", HttpRequest = null,
+            HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET" }]
+        }, [new() { Name = "A", Value = "${B}" }, new() { Name = "B", Value = "${A}" }], CancellationToken.None));
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     private static PlanDto CreatePlan() => new()

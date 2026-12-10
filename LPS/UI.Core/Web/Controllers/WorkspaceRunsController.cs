@@ -31,7 +31,7 @@ public sealed class WorkspaceRunsController(IWorkspaceRunService runs) : Control
     [ProducesResponseType(typeof(ProblemDetails), 400)]
     public async Task<ActionResult<WorkspaceRun>> Start(StartWorkspaceRunRequest request, CancellationToken token)
     {
-        var run = await runs.StartAsync(request.PlanId, token, request.RoundNames);
+        var run = await runs.StartAsync(request.PlanId, token, request.RoundNames, request.EnvironmentName);
         return CreatedAtAction(nameof(Get), new { id = run.Id }, run);
     }
 

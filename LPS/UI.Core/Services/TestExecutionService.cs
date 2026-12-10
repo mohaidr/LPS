@@ -205,7 +205,7 @@ namespace LPS.UI.Core.Services
                         return false;
                     }
 
-                    var variableHolder = await BuildVariableHolder(variableDto, true, parameters.CancellationToken);
+                    var variableHolder = await BuildServices.VariableBuilder.CreateAsync(_variableFactory, variableDto, parameters.CancellationToken);
                     _variableManager.PutAsync(variableDto.Name, variableHolder, parameters.CancellationToken).Wait();
                 }
 
@@ -232,7 +232,7 @@ namespace LPS.UI.Core.Services
                                 varResults.PrintValidationErrors(_logger);
                                 return false;
                             }
-                            var variableHolder = await BuildVariableHolder(variableDto, false, parameters.CancellationToken);
+                            var variableHolder = await BuildServices.VariableBuilder.CreateAsync(_variableFactory, variableDto, parameters.CancellationToken);
                             _variableManager.PutAsync(variableDto.Name, variableHolder, parameters.CancellationToken).Wait();
                         }
                     }
@@ -341,52 +341,6 @@ namespace LPS.UI.Core.Services
                 .ExecuteAsync(plan, parameters.CancellationToken);
             await _logger.LogAsync(_runtimeOperationIdProvider.OperationId,
                 $"Plan '{plan.Name}' execution has completed", LPSLoggingLevel.Information);
-        }
-
-        private async Task<IVariableHolder> BuildVariableHolder(
-            VariableDto variableDto,
-            bool isGlobal,
-            CancellationToken cancellationToken)
-        {
-            var variableType = variableDto.As.ToVariableType();
-
-            switch (variableType)
-            {
-                case VariableType.String:
-                case VariableType.QString:
-                case VariableType.JsonString:
-                case VariableType.XmlString:
-                case VariableType.CsvString:
-                case VariableType.QJsonString:
-                case VariableType.QXmlString:
-                case VariableType.QCsvString:
-                    return await _variableFactory.CreateStringAsync(
-                        variableDto.Value,
-                        variableType,
-                        variableDto.Regex,
-                        true,
-                        cancellationToken);
-
-                case VariableType.Int:
-                case VariableType.Double:
-                case VariableType.Float:
-                case VariableType.Decimal:
-                    return await _variableFactory.CreateNumberAsync(
-                        variableDto.Value,
-                        variableType,
-                        true,
-                        cancellationToken);
-
-                case VariableType.Boolean:
-                    return await _variableFactory.CreateBooleanAsync(
-                        variableDto.Value,
-                        true,
-                        cancellationToken);
-
-                default:
-                    throw new NotImplementedException(
-                        $"Variable type '{variableType}' is not yet supported in {nameof(BuildVariableHolder)}.");
-            }
         }
 
         private HttpIteration ProcessIteration(RoundDto roundDto, HttpIterationDto iterationDto)

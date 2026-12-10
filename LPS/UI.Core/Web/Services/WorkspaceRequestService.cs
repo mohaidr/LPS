@@ -4,12 +4,14 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using AutoMapper;
 using FluentValidation;
+using FluentValidation.Results;
 using LPS.AutoMapper;
 using LPS.Domain.Common.Interfaces;
 using LPS.Domain.LPSFlow.LPSHandlers;
 using LPS.Domain.LPSRequest.LPSHttpRequest;
 using LPS.Infrastructure.Caching;
 using LPS.Infrastructure.Logger;
+using LPS.Infrastructure.Nodes;
 using LPS.Infrastructure.LPSClients;
 using LPS.Infrastructure.LPSClients.Certificates;
 using LPS.Infrastructure.LPSClients.HeaderServices;
@@ -20,10 +22,15 @@ using LPS.Infrastructure.LPSClients.SessionManager;
 using LPS.Infrastructure.LPSClients.URLServices;
 using LPS.Infrastructure.PlaceHolderService;
 using LPS.Infrastructure.PlaceHolderService.Methods;
+using LPS.Infrastructure.Skip;
+using LPS.Infrastructure.VariableServices;
 using LPS.Infrastructure.VariableServices.GlobalVariableManager;
 using LPS.UI.Common.DTOs;
+using LPS.UI.Common.Extensions;
+using LPS.UI.Core.BuildServices;
 using LPS.UI.Core.Web.Models;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using DomainLogger = LPS.Domain.Common.Interfaces.ILogger;
 using DomainRequest = LPS.Domain.HttpRequest;
@@ -41,12 +48,35 @@ public sealed class WorkspaceRequestService(
     {
         ArgumentNullException.ThrowIfNull(request);
         RejectExecutionExpressions(request);
-        return (await SendRequestsAsync([request], null, token))[0];
+        return (await SendRequestsAsync([request], null, [], token))[0];
     }
 
     public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(HttpIterationDto iteration, CancellationToken token)
+        => SendAsync(iteration, [], token);
+
+    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(
+        HttpIterationDto iteration, IReadOnlyList<VariableDto> variables, CancellationToken token)
+        => SendAsync(new WorkspaceRequestPreview(iteration, variables), token);
+
+    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(WorkspaceRequestPreview preview, CancellationToken token)
     {
+        ArgumentNullException.ThrowIfNull(preview);
+        var iteration = preview.Iteration;
         ArgumentNullException.ThrowIfNull(iteration);
+        var variablePlan = new PlanDto
+        {
+            Name = "Preview", Variables = preview.Variables?.ToList() ?? [],
+            Environments = preview.Environments?.ToList() ?? []
+        };
+        new LPSValidators.PlanValidator(variablePlan).ValidateAndThrow(variablePlan);
+        var environment = WorkspaceEnvironmentSelection.Select(variablePlan, preview.EnvironmentName);
+        var definitions = variablePlan.Variables.Select((variable, index) => (variable, $"Variables[{index}]"));
+        if (environment != null)
+        {
+            var environmentIndex = variablePlan.Environments.IndexOf(environment);
+            definitions = definitions.Concat(environment.Variables.Select((variable, index) =>
+                (variable, $"Environments[{environmentIndex}].Variables[{index}]")));
+        }
         if (iteration.HttpRequests == null)
             throw new ArgumentException("Choose an ordered iteration to test a sequence.");
         if (!string.IsNullOrWhiteSpace(iteration.SkipIf) || iteration.Before?.Count > 0 || iteration.After?.Count > 0)
@@ -56,20 +86,46 @@ public sealed class WorkspaceRequestService(
         var validation = new LPSValidators.IterationValidator(iteration).Validate();
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
-        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, token);
+        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, definitions, token);
     }
 
     private async Task<IReadOnlyList<WorkspaceRequestResult>> SendRequestsAsync(
-        IReadOnlyList<HttpRequestDto> requests, string? baseUrl, CancellationToken token)
+        IReadOnlyList<HttpRequestDto> requests, string? baseUrl,
+        IEnumerable<(VariableDto Variable, string Path)> definitions, CancellationToken token)
     {
         var logger = new PreviewLogger(diagnostics);
         var operation = new RuntimeOperationIdProvider();
         var sessions = new SessionManager(operation, logger);
         var variables = new VariableManager(operation, logger);
-        var processor = new PlaceholderProcessor(Array.Empty<IPlaceholderMethod>(), sessions, variables, operation, logger);
-        var resolver = new PlaceholderResolverService(new PreviewPlaceholderProcessor(processor, token), operation, logger);
         using var memory = new MemoryCache(new MemoryCacheOptions());
         var bodies = new MemoryCacheService<string>(memory);
+        var services = new ServiceCollection();
+        services.AddSingleton<DomainLogger>(logger);
+        services.AddSingleton<IRuntimeOperationIdProvider>(operation);
+        services.AddSingleton<ISessionManager>(sessions);
+        services.AddSingleton<IVariableManager>(variables);
+        services.AddSingleton<ICacheService<string>>(bodies);
+        services.AddSingleton<INodeMetadata>(_ => new NodeMetadata(ClusterConfiguration.GetDefaultInstance(INode.NodeIP, 0)));
+        services.AddSingleton<LPS.Domain.Domain.Common.Interfaces.IExpressionEvaluator, ExpressionEvaluator>();
+        services.AddPlaceholderResolution();
+        services.AddSingleton<IPlaceholderProcessor>(provider => new PreviewPlaceholderProcessor(
+            new PlaceholderProcessor(provider.GetServices<IPlaceholderMethod>(), sessions, variables, operation, logger), logger, token));
+        using var provider = services.BuildServiceProvider();
+        var resolver = provider.GetRequiredService<IPlaceholderResolverService>();
+        var factory = new VariableFactory(resolver, logger, operation);
+        foreach (var (definition, path) in definitions)
+        {
+            try
+            {
+                var holder = await VariableBuilder.CreateAsync(factory, definition, token);
+                await variables.PutAsync(definition.Name, holder, token);
+            }
+            catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidCastException or OverflowException)
+            {
+                throw new ValidationException([new ValidationFailure($"{path}.Value",
+                    $"Variable '{definition.Name}' could not be resolved as {definition.As}. Check its value and any referenced variables or methods.")]);
+            }
+        }
         var httpSettings = (await settings.GetAsync(token)).Settings.HttpClient;
         var defaults = HttpClientConfiguration.GetDefaultInstance();
         var config = new HttpClientConfiguration(defaults.PooledConnectionLifetime, defaults.PooledConnectionIdleTimeout,
@@ -235,27 +291,42 @@ public sealed class WorkspaceRequestService(
         SslOptions = new() { ClientCertificates = new X509CertificateCollection { certificate } }
     };
 
-    private sealed class PreviewPlaceholderProcessor(IPlaceholderProcessor inner, CancellationToken operationToken) : IPlaceholderProcessor
+    private sealed class PreviewPlaceholderProcessor(
+        PlaceholderProcessor inner, PreviewLogger logger, CancellationToken operationToken) : IPlaceholderProcessor
     {
         public async Task<string> ProcessPlaceholderAsync(string placeholder, string sessionId, CancellationToken token)
         {
             token = token.CanBeCanceled ? token : operationToken;
             token.ThrowIfCancellationRequested();
             if (placeholder.EndsWith(")", StringComparison.Ordinal))
-                throw new ArgumentException("Use Run test for placeholder expressions and plan variables.");
+            {
+                var opening = placeholder.IndexOf('(');
+                if (opening < 1 || !inner.SupportsMethod(placeholder[..opening].Trim()))
+                    throw new ArgumentException("An unknown or invalid placeholder method was used.");
+            }
+            var errors = logger.ErrorCount;
             var resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
+            token.ThrowIfCancellationRequested();
+            if (logger.ErrorCount != errors)
+                throw new ArgumentException("A placeholder method or variable could not be evaluated. Check its arguments and value.");
             if (resolved?.Contains("${", StringComparison.Ordinal) == true)
-                throw new ArgumentException("A binding is unresolved. Capture its value in a preceding page, or use Run test for plan variables and expressions.");
+                throw new ArgumentException("A binding is unresolved. Define its plan variable first, or capture its value in a preceding page.");
             return resolved;
         }
     }
 
     private sealed class PreviewLogger(Microsoft.Extensions.Logging.ILogger diagnostics) : DomainLogger
     {
+        private int _errorCount;
+        public int ErrorCount => Volatile.Read(ref _errorCount);
+
         public void Log(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
             => Log(message, level, token);
         public void Log(string message, LPSLoggingLevel level, CancellationToken token = default)
-            => diagnostics.Log(level switch
+        {
+            if (level != LPSLoggingLevel.Verbose && level != LPSLoggingLevel.Information && level != LPSLoggingLevel.Warning)
+                Interlocked.Increment(ref _errorCount);
+            diagnostics.Log(level switch
             {
                 LPSLoggingLevel.Verbose => LogLevel.Debug,
                 LPSLoggingLevel.Information => LogLevel.Information,
@@ -263,6 +334,7 @@ public sealed class WorkspaceRequestService(
                 LPSLoggingLevel.Error => LogLevel.Error,
                 _ => LogLevel.Critical
             }, "{Message}", message);
+        }
         public Task LogAsync(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
         {
             Log(eventId, message, level, token);

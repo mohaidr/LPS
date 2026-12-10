@@ -12,7 +12,9 @@ namespace LPS.UI.Core.LPSValidators
                 .NotNull().NotEmpty().WithMessage("'Environment Name' must not be empty");
 
             // Validate Variables property using VariableValidator
+            RuleFor(env => env.Variables).NotNull();
             RuleForEach(env => env.Variables)
+                .NotNull()
                 .SetValidator(new VariableValidator())
                 .WithMessage("Invalid variable detected in the environment");
         }
