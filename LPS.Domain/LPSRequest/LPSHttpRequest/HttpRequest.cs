@@ -62,6 +62,10 @@ namespace LPS.Domain
 
         public string? Name { get; private set; }
 
+        public int ThinkTime { get; private set; }
+
+        public Task ApplyThinkTimeAsync(CancellationToken token) => Task.Delay(ThinkTime, token);
+
         public string HttpMethod { get; protected set; }
 
         public URL Url { get; protected set; }

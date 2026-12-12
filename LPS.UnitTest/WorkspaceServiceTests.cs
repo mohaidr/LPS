@@ -17,6 +17,7 @@ using Microsoft.Extensions.Hosting;
 using Moq;
 using Moq.Protected;
 using System.Net;
+using System.Diagnostics;
 using System.Text;
 using System.Collections.Concurrent;
 using System.Net.Sockets;
@@ -1332,8 +1333,10 @@ public class WorkspaceServiceTests : IDisposable
     {
         var service = new WorkspacePlanService(Options, Metadata);
         var plan = CreatePlan();
-        plan.Rounds[0].Iterations[0].HttpRequest.HttpMethod = "POST";
-        plan.Rounds[0].Iterations[0].HttpRequest.Payload = new() { Type = Payload.PayloadType.Raw, Raw = "{\"message\":\"caf\u00e9\"}" };
+        var request = Assert.IsType<HttpRequestDto>(plan.Rounds[0].Iterations[0].HttpRequest);
+        request.HttpMethod = "POST";
+        request.ThinkTime = "125";
+        request.Payload = new() { Type = Payload.PayloadType.Raw, Raw = "{\"message\":\"caf\u00e9\"}" };
         var saved = await service.SaveAsync(null, plan, CancellationToken.None);
         var path = Path.Combine(_directory, "plans", $"{saved.Id}.json");
         var original = await File.ReadAllBytesAsync(path);
@@ -1696,8 +1699,8 @@ public class WorkspaceServiceTests : IDisposable
         iteration.BaseUrl = "https://example.com/api";
         iteration.HttpRequests = new List<HttpRequestDto>
         {
-            new() { Name = "Login", URL = "/login", HttpMethod = "POST", CaptureEveryResponse = "false", Capture = new() { To = "Login", As = "Json" } },
-            new() { Name = "Cart", URL = "/cart", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" } }
+            new() { Name = "Login", URL = "/login", HttpMethod = "POST", ThinkTime = "80", CaptureEveryResponse = "false", Capture = new() { To = "Login", As = "Json" } },
+            new() { Name = "Cart", URL = "/cart", HttpMethod = "GET", ThinkTime = "120", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" } }
         };
         var service = new WorkspacePlanService(Options, Metadata);
 
@@ -1705,10 +1708,15 @@ public class WorkspaceServiceTests : IDisposable
         var reloaded = await service.GetAsync(saved.Id, CancellationToken.None);
         var result = reloaded.Plan.Rounds[0].Iterations[0];
         Assert.Null(result.HttpRequest);
+        Assert.NotNull(result.HttpRequests);
         Assert.Equal(new[] { "/login", "/cart" }, result.HttpRequests!.Select(request => request.URL));
         Assert.Equal("false", result.HttpRequests[0].CaptureEveryResponse);
         result.DeepCopy(out var copy);
+        Assert.NotNull(copy.HttpRequests);
         Assert.Equal("false", copy.HttpRequests![0].CaptureEveryResponse);
+        Assert.Equal(new[] { "80", "120" }, copy.HttpRequests.Select(request => request.ThinkTime));
+        copy.HttpRequests[0].ThinkTime = "500";
+        Assert.Equal("80", result.HttpRequests[0].ThinkTime);
         copy.HttpRequests![1].HttpHeaders["Authorization"] = "changed";
         Assert.Equal("Bearer ${Login.Body.token}", result.HttpRequests[1].HttpHeaders["Authorization"]);
         Assert.Equal("https://example.com/api/login",
@@ -1792,6 +1800,116 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(new[] { "https://example.com/login", "https://shop.example/cart", "https://receipts.example/receipt" }, requests.Select(request => request.Url));
         Assert.Equal("Bearer captured-token", requests[1].Authorization);
         Assert.Equal("Bearer ${Login.Body.token}", iteration.HttpRequests[1].HttpHeaders["Authorization"]);
+    }
+
+    [Fact]
+    public async Task ThinkTime_PreviewWaitsForEachPageButExcludesPausesFromHttpLatency()
+    {
+        var sentAt = new List<double>();
+        var elapsed = Stopwatch.StartNew();
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((_, _) =>
+            {
+                sentAt.Add(elapsed.Elapsed.TotalMilliseconds);
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("ok") });
+            });
+        using var client = new HttpClient(handler.Object);
+        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        {
+            Name = "Think time", HttpRequest = null,
+            HttpRequests = new()
+            {
+                new() { URL = "https://example.test/first", HttpMethod = "GET", ThinkTime = "${Pause}" },
+                new() { URL = "https://example.test/second", HttpMethod = "GET", ThinkTime = "400" }
+            }
+        }, [new() { Name = "Pause", Value = "300", As = "Int" }], CancellationToken.None);
+
+        Assert.Equal(2, sentAt.Count);
+        Assert.True(sentAt[0] >= 284);
+        Assert.True(sentAt[1] - sentAt[0] >= 384);
+        Assert.All(results, result => Assert.True(result.ElapsedMilliseconds < 200, "HTTP latency must exclude think time."));
+    }
+
+    [Fact]
+    public async Task ThinkTime_SinglePreviewCanBeCancelledBeforeSending()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        using var cancellation = new CancellationTokenSource();
+        var preview = CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", ThinkTime = int.MaxValue.ToString()
+        }, cancellation.Token);
+        Assert.False(preview.IsCompleted);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => preview);
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    [InlineData("1e3")]
+    [InlineData("2147483648")]
+    [InlineData("invalid")]
+    public async Task ThinkTime_InvalidValuesAreRejectedBeforeSendingOrSaving(string configured)
+    {
+        var plan = CreatePlan();
+        var request = Assert.IsType<HttpRequestDto>(plan.Rounds[0].Iterations[0].HttpRequest);
+        request.ThinkTime = configured;
+        var failure = await Assert.ThrowsAsync<ValidationException>(() =>
+            new WorkspacePlanService(Options, Metadata).SaveAsync(null, plan, CancellationToken.None));
+        Assert.Contains(failure.Errors, error => error.PropertyName.EndsWith(".ThinkTime"));
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        await Assert.ThrowsAsync<ValidationException>(() =>
+            CreateRequestService(client).SendAsync(request, CancellationToken.None));
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData("", 0)]
+    [InlineData("0", 0)]
+    [InlineData("125", 125)]
+    [InlineData("${Pause}", 250)]
+    public void ThinkTime_MappingSetupCopyAndCloningPreserveOptionalOrResolvedSettings(string? configured, int expected)
+    {
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string value, string session, CancellationToken token) => value);
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<int>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string value, string session, CancellationToken token) => value == "${Pause}" ? 250 : int.Parse(value));
+        var request = MapEngineRequest(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", ThinkTime = configured
+        }, resolver.Object);
+
+        Assert.Equal(expected, request.ThinkTime);
+        Assert.Equal(expected, Assert.IsType<DomainHttpRequest>(request.Clone()).ThinkTime);
+        var command = new DomainHttpRequest.SetupCommand { Url = request.Url, HttpMethod = "GET", ThinkTime = expected };
+        var copied = new DomainHttpRequest.SetupCommand();
+        command.Copy(copied);
+        Assert.Equal(expected, copied.ThinkTime);
+        var iteration = new LPS.Domain.HttpIteration(new LPS.Domain.HttpIteration.SetupCommand
+        {
+            Name = "Think time", Mode = LPS.Domain.Domain.Common.Enums.IterationMode.R, RequestCount = 1
+        }, Mock.Of<LPS.Domain.Domain.Common.Interfaces.IExpressionEvaluator>(),
+            Mock.Of<LPS.Domain.Common.Interfaces.ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+        iteration.SetHttpRequests([request], null);
+        Assert.Equal(expected, Assert.IsType<LPS.Domain.HttpIteration>(iteration.Clone()).HttpRequests[0].ThinkTime);
+    }
+
+    [Fact]
+    public void ThinkTime_DomainRejectsNegativeValues()
+    {
+        var request = new DomainHttpRequest(new DomainHttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.test"), HttpMethod = "GET", ThinkTime = -1
+        }, Mock.Of<LPS.Domain.Common.Interfaces.ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+        Assert.False(request.IsValid);
     }
 
     [Theory]

@@ -59,6 +59,9 @@ namespace LPS.UI.Common.DTOs
 
         public string? Name { get; set; }
 
+        [DefaultValue("0")]
+        public string? ThinkTime { get; set; } = "0";
+
         // URL for the HTTP request (supports placeholders)
         [YamlAlias("url")]
         [YamlMember(Alias = "url")]
@@ -134,6 +137,7 @@ namespace LPS.UI.Common.DTOs
             {
                 URL = this.URL,
                 Name = this.Name,
+                ThinkTime = this.ThinkTime,
                 HttpMethod = this.HttpMethod,
                 HttpVersion = this.HttpVersion,
                 SkipIf = this.SkipIf,

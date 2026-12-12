@@ -28,6 +28,11 @@ namespace LPS.UI.Core.LPSValidators
             ArgumentNullException.ThrowIfNull(requestDto);
             _requestDto = requestDto;
 
+            RuleFor(dto => dto.ThinkTime)
+                .Must(value => string.IsNullOrWhiteSpace(value) || value.StartsWith("$")
+                    || (int.TryParse(value, out var milliseconds) && milliseconds >= 0))
+                .WithMessage("'ThinkTime' must be a non-negative whole number of milliseconds or a placeholder variable.");
+
             RuleFor(dto => dto.HttpVersion)
                 .NotEmpty()
                 .WithMessage("The 'HttpVersion' cannot be null or empty.")

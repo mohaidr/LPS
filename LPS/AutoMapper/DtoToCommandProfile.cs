@@ -137,6 +137,8 @@ namespace LPS.AutoMapper
                 .ForMember(dest => dest.Before, opt => opt.MapFrom(src => src.Before))
                 .ForMember(dest => dest.After, opt => opt.MapFrom(src => src.After))
                 .ForMember(dest => dest.Retry, opt => opt.MapFrom(src => BuildRetryPolicy(src)))
+                .ForMember(dest => dest.ThinkTime, opt => opt.MapFrom(src => ResolvePlaceholderAsync<int>(
+                    string.IsNullOrWhiteSpace(src.ThinkTime) ? "0" : src.ThinkTime).Result))
                 .ForMember(dest => dest.HttpHeaders, opt => opt.MapFrom(src => src.HttpHeaders.ToDictionary(
                     kvp => kvp.Key,
                     kvp => kvp.Value)))

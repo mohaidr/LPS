@@ -84,6 +84,8 @@ namespace LPS.Domain
 
                     _executionStatus = CommandExecutionStatus.Ongoing;
 
+                    await entity.ApplyThinkTimeAsync(token);
+
                     int attempt = 0;
                     while (true)
                     {

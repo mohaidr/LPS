@@ -48,6 +48,10 @@ public sealed class WorkspaceRequestService(
     {
         ArgumentNullException.ThrowIfNull(request);
         RejectExecutionExpressions(request);
+        var validation = new LPSValidators.RequestValidator(request).Validate(request,
+            options => options.IncludeProperties(nameof(HttpRequestDto.ThinkTime)));
+        if (!validation.IsValid)
+            throw new ValidationException(validation.Errors);
         return (await SendRequestsAsync([request], null, [], token))[0];
     }
 
@@ -165,6 +169,7 @@ public sealed class WorkspaceRequestService(
                 using var certificate = LoadCertificate(request);
                 using var certificateClient = certificate == null ? null
                     : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
+                await request.ApplyThinkTimeAsync(token);
                 var started = Stopwatch.GetTimestamp();
                 HttpResponsePreview preview;
                 try

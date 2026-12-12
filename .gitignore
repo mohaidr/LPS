@@ -94,4 +94,5 @@ examples
 *.db-wal
 *.db-shm
 *.md
+!/.github/skills/**/*.md
 /lps-docs

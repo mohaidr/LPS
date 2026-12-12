@@ -33,6 +33,10 @@ namespace LPS.Domain
                 _command = command;
 
                 #region Validation Rules
+                RuleFor(command => command.ThinkTime)
+                    .GreaterThanOrEqualTo(0)
+                    .WithMessage("'ThinkTime' must be a non-negative number of milliseconds.");
+
                 RuleFor(command => command.HttpVersion)
                     .NotEmpty()
                     .WithMessage("The 'HttpVersion' cannot be null or empty.")

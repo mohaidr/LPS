@@ -40,6 +40,7 @@ namespace LPS.Domain
             }
             public Guid? Id { get; set; }
             public string? Name { get; set; }
+            public int ThinkTime { get; set; }
             public URL Url { get; set; }
             public RequestSequenceUrl? SequenceUrl { get; set; }
             public string HttpMethod { get; set; }
@@ -69,6 +70,7 @@ namespace LPS.Domain
             {
                 targetCommand.Id = this.Id;
                 targetCommand.Name = this.Name;
+                targetCommand.ThinkTime = this.ThinkTime;
                 targetCommand.Url = this.Url;
                 targetCommand.SequenceUrl = this.SequenceUrl;
                 targetCommand.HttpMethod = this.HttpMethod;
@@ -125,6 +127,7 @@ namespace LPS.Domain
             {
                 this.HttpMethod = command.HttpMethod;
                 this.Name = command.Name;
+                this.ThinkTime = command.ThinkTime;
                 this.HttpVersion = command.HttpVersion;
                 this.SkipIf = command.SkipIf;
                 this.Before = command.Before ?? new List<string>();
@@ -190,6 +193,7 @@ namespace LPS.Domain
             {
                 clone.Id = this.Id;
                 clone.Name = this.Name;
+                clone.ThinkTime = this.ThinkTime;
                 clone.CaptureEveryResponse = this.CaptureEveryResponse;
                 clone.SequenceUrl = this.SequenceUrl;
                 clone.HttpMethod = this.HttpMethod;

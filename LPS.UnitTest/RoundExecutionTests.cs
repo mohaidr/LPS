@@ -569,6 +569,117 @@ namespace LPS.UnitTest
             return client.Object;
         }
 
+        [Fact]
+        public async Task ThinkTime_OrderedPagesWaitOnEverySequenceIncludingTheFirstPage()
+        {
+            var round = CreateRound(new Round.SetupCommand { NumberOfClients = 1 }, mode: IterationMode.CRB);
+            var iteration = Assert.IsType<HttpIteration>(Assert.Single(round.GetReadOnlyIterations()));
+            iteration.SetHttpRequests(new[] { 80, 120 }.Select((delay, index) =>
+                new HttpRequest(new HttpRequest.SetupCommand
+                {
+                    Url = new URL($"https://example.com/{index}"), HttpMethod = "GET", ThinkTime = delay
+                }, _logger, _operationId)), null);
+            var sentAt = new List<double>();
+            var elapsed = Stopwatch.StartNew();
+            _sendAsync = (_, _, _) =>
+            {
+                sentAt.Add(elapsed.Elapsed.TotalMilliseconds);
+                return Task.FromResult(_response);
+            };
+
+            await RunAsync(round);
+
+            Assert.Equal(4, sentAt.Count);
+            for (var index = 0; index < sentAt.Count; index++)
+                Assert.True(sentAt[index] - (index == 0 ? 0 : sentAt[index - 1]) >= (index % 2 == 0 ? 80 : 120) - 16);
+            Assert.Equal(new[] { "/0", "/1", "/0", "/1" },
+                _requests.Select(request => new Uri(request.Path).AbsolutePath));
+        }
+
+        [Fact]
+        public async Task ThinkTime_RetriesDoNotRepeatTheRequestPause()
+        {
+            var request = new HttpRequest(new HttpRequest.SetupCommand
+            {
+                Url = new URL("https://example.com"), HttpMethod = "GET", ThinkTime = 300,
+                Retry = new RetryPolicy { If = "retry", MaxRetries = 1, DelayInMs = 10 }
+            }, _logger, _operationId);
+            Assert.True(request.IsValid);
+            _expressions.Setup(expression => expression.EvaluateAsync("retry", It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(true);
+            var sentAt = new List<double>();
+            var elapsed = Stopwatch.StartNew();
+            _sendAsync = (_, _, _) =>
+            {
+                sentAt.Add(elapsed.Elapsed.TotalMilliseconds);
+                return Task.FromResult(_response);
+            };
+            var command = new HttpRequest.ExecuteCommand(CreateClient(), Mock.Of<ISkippedRequestReporter>(),
+                _logger, Mock.Of<IWatchdog>(), _operationId, _expressions.Object);
+
+            await command.ExecuteAsync(request, CancellationToken.None);
+
+            Assert.Equal(CommandExecutionStatus.Completed, command.Status);
+            Assert.Equal(2, sentAt.Count);
+            Assert.True(sentAt[0] >= 284);
+            Assert.True(sentAt[1] - sentAt[0] < 200, "Retries should use only their own retry delay.");
+        }
+
+        [Fact]
+        public async Task ThinkTime_SkippedRequestsDoNotWaitOrSend()
+        {
+            var request = new HttpRequest(new HttpRequest.SetupCommand
+            {
+                Url = new URL("https://example.com"), HttpMethod = "GET", ThinkTime = int.MaxValue, SkipIf = "skip"
+            }, _logger, _operationId);
+            _expressions.Setup(expression => expression.EvaluateAsync("skip", It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(true);
+            var skipped = new Mock<ISkippedRequestReporter>();
+            var command = new HttpRequest.ExecuteCommand(CreateClient(), skipped.Object,
+                _logger, Mock.Of<IWatchdog>(), _operationId, _expressions.Object);
+
+            await command.ExecuteAsync(request, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.Equal(CommandExecutionStatus.Skipped, command.Status);
+            Assert.Empty(_requests);
+            skipped.Verify(reporter => reporter.ReportSkippedRequestAsync(request.Id, It.IsAny<CancellationToken>()), Times.Once);
+        }
+
+        [Fact]
+        public async Task ThinkTime_CancellingThePausePreventsSending()
+        {
+            var request = new HttpRequest(new HttpRequest.SetupCommand
+            {
+                Url = new URL("https://example.com"), HttpMethod = "GET", ThinkTime = int.MaxValue
+            }, _logger, _operationId);
+            var command = new HttpRequest.ExecuteCommand(CreateClient(), Mock.Of<ISkippedRequestReporter>(),
+                _logger, Mock.Of<IWatchdog>(), _operationId, _expressions.Object);
+            var execution = command.ExecuteAsync(request, _cancellation.Token);
+            Assert.False(execution.IsCompleted);
+
+            _cancellation.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+            Assert.Empty(_requests);
+        }
+
+        [Fact]
+        public void ThinkTime_OmittedPauseDoesNotSuspendExecution()
+        {
+            var request = new HttpRequest(new HttpRequest.SetupCommand
+            {
+                Url = new URL("https://example.com"), HttpMethod = "GET"
+            }, _logger, _operationId);
+            var command = new HttpRequest.ExecuteCommand(CreateClient(), Mock.Of<ISkippedRequestReporter>(),
+                _logger, Mock.Of<IWatchdog>(), _operationId, _expressions.Object);
+
+            var execution = command.ExecuteAsync(request, CancellationToken.None);
+
+            Assert.True(execution.IsCompletedSuccessfully);
+            Assert.Equal(CommandExecutionStatus.Completed, command.Status);
+            Assert.Single(_requests);
+        }
+
         private Task RunAsync(Round round) => new Round.ExecuteCommand(
             _logger, Mock.Of<IWatchdog>(), _operationId, Mock.Of<ISkippedRequestReporter>(),
             _clients.Object, Mock.Of<IClientConfiguration<HttpRequest>>(), _repository.Object,

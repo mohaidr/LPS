@@ -77,6 +77,7 @@ namespace Apis.AutoMapper
                 .ForMember(d => d.HttpMethod, m => m.MapFrom(s => s.HttpMethod))
                 .ForMember(d => d.SkipIf, m => m.MapFrom(s => s.SkipIf))
                 .ForMember(d => d.HttpVersion, m => m.MapFrom(s => s.HttpVersion))
+                .ForMember(d => d.ThinkTime, m => m.MapFrom(s => s.ThinkTime.ToString(System.Globalization.CultureInfo.InvariantCulture)))
                 .ForMember(d => d.HttpHeaders, m => m.MapFrom(s => s.HttpHeaders))
                 .ForMember(d => d.DownloadHtmlEmbeddedResources, m => m.MapFrom(s => s.DownloadHtmlEmbeddedResources.ToString().ToLower()))
                 .ForMember(d => d.SaveResponse, m => m.MapFrom(s => s.SaveResponse.ToString().ToLower()))

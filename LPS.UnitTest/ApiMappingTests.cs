@@ -52,6 +52,7 @@ public class ApiMappingTests
         Assert.Equal(strategy.ToString(), retry.Strategy);
         Assert.Equal("1000", retry.DelayInMs);
         Assert.Equal(maxDelay?.ToString(), retry.MaxDelayInMs);
+        Assert.Equal("125", dto.HttpRequest.ThinkTime);
     }
 
     [Fact]
@@ -81,6 +82,7 @@ public class ApiMappingTests
         {
             Url = new URL("https://example.test"),
             HttpMethod = "GET",
+            ThinkTime = 125,
             Retry = retry
         }, logger, operation);
         Assert.True(request.IsValid);
