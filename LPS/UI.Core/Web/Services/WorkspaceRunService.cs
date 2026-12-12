@@ -17,35 +17,38 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
     private readonly IWorkspacePlanService _plans;
     private readonly WorkspaceOptions _options;
     private readonly ILogger<WorkspaceRunService> _logger;
+    private readonly IWorkspaceMetadataStore _metadata;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly string _directory;
     private Process? _process;
     private WorkspaceRun? _activeRun;
     private Task _completion = Task.CompletedTask;
     private bool _stopRequested;
+    private bool _initialized;
 
-    public WorkspaceRunService(IWorkspacePlanService plans, WorkspaceOptions options, ILogger<WorkspaceRunService> logger)
+    public WorkspaceRunService(IWorkspacePlanService plans, WorkspaceOptions options, ILogger<WorkspaceRunService> logger,
+        IWorkspaceMetadataStore metadata)
     {
         _plans = plans;
         _options = options;
         _logger = logger;
+        _metadata = metadata;
         _directory = Path.Combine(Path.GetFullPath(options.DataDirectory), "runs");
         Directory.CreateDirectory(_directory);
     }
 
-    public async Task<IReadOnlyList<WorkspaceRun>> ListAsync(CancellationToken token)
+    public async Task<WorkspacePage<WorkspaceRunSummary>> ListAsync(CancellationToken token, int limit = 20,
+        string? cursor = null, string? search = null, string? status = null)
     {
-        var runs = new List<WorkspaceRun>();
-        foreach (var directory in Directory.EnumerateDirectories(_directory))
-        {
-            if (Guid.TryParse(Path.GetFileName(directory), out var id) && File.Exists(Path.Combine(directory, "run.json")))
-                runs.Add(await ReadRunAsync(id, token));
-        }
-        return runs.OrderByDescending(run => run.StartedAt).ToArray();
+        await EnsureInitializedAsync(token);
+        await RefreshActiveRunAsync(token);
+        return await _metadata.ListRunsAsync(limit, cursor, search, status, token);
     }
 
     public async Task<WorkspaceRunDetails> GetAsync(Guid id, CancellationToken token)
     {
+        await EnsureInitializedAsync(token);
+        await RefreshActiveRunAsync(token);
         var run = await ReadRunAsync(id, token);
         var directory = RunDirectory(id);
         var logs = new List<string>();
@@ -77,7 +80,9 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
 
     public async Task<Stream> OpenLogAsync(Guid id, CancellationToken token)
     {
-        var run = await ReadRunAsync(id, token);
+        await EnsureInitializedAsync(token);
+        await RefreshActiveRunAsync(token);
+        var run = await _metadata.GetRunAsync(id, token);
         if (IsActive(run.State))
             throw new InvalidOperationException("The LPS log is available to download after the run finishes finalizing.");
 
@@ -113,6 +118,7 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
     public async Task<WorkspaceRun> StartAsync(Guid planId, CancellationToken token, IReadOnlyList<string>? roundNames = null,
         string? environmentName = null)
     {
+        await EnsureInitializedAsync(token);
         await _gate.WaitAsync(token);
         try
         {
@@ -192,6 +198,7 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
 
     public async Task<WorkspaceRun> StopAsync(Guid id, CancellationToken token)
     {
+        await EnsureInitializedAsync(token);
         await _gate.WaitAsync(token);
         try
         {
@@ -294,32 +301,48 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
 
     private async Task<WorkspaceRun> ReadRunAsync(Guid id, CancellationToken token)
     {
-        var path = Path.Combine(RunDirectory(id), "run.json");
+        var summary = await _metadata.GetRunAsync(id, token);
+        var path = Path.Combine(RunDirectory(id), "plan.json");
         if (!File.Exists(path))
-            throw new KeyNotFoundException("Run not found.");
-        var run = JsonSerializer.Deserialize<WorkspaceRun>(await File.ReadAllTextAsync(path, token), JsonOptions)
-            ?? throw new InvalidDataException("The saved run is empty.");
-        if (IsActive(run.State))
-        {
-            if (_activeRun?.Id != id)
-                return run with { State = "Interrupted" };
-            var statePath = Path.Combine(RunDirectory(id), "state");
-            if (File.Exists(statePath))
-            {
-                var state = (await File.ReadAllTextAsync(statePath, token)).Trim();
-                if (state == "Finalizing" || run.State != "Stopping" && state == "Running")
-                    return run with { State = state };
-            }
-        }
-        return run;
+            throw new KeyNotFoundException("The run's saved plan is unavailable.");
+        var plan = JsonSerializer.Deserialize<PlanDto>(await File.ReadAllTextAsync(path, token), JsonOptions)
+            ?? throw new InvalidDataException("The run's saved plan is empty.");
+        return new(summary.Id, summary.PlanId, summary.Name, summary.State, summary.StartedAt, summary.FinishedAt,
+            summary.ExitCode, summary.DashboardPort, plan, summary.RoundNames, summary.EnvironmentName);
     }
 
-    private async Task SaveRunAsync(WorkspaceRun run, CancellationToken token)
+    private Task SaveRunAsync(WorkspaceRun run, CancellationToken token) => _metadata.SaveRunAsync(run, token);
+
+    private async Task EnsureInitializedAsync(CancellationToken token)
     {
-        var path = Path.Combine(RunDirectory(run.Id), "run.json");
-        var temporary = $"{path}.tmp";
-        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(run, JsonOptions), token);
-        File.Move(temporary, path, overwrite: true);
+        if (_initialized) return;
+        await _gate.WaitAsync(token);
+        try
+        {
+            if (_initialized) return;
+            await _metadata.InterruptRunsAsync(token);
+            _initialized = true;
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task RefreshActiveRunAsync(CancellationToken token)
+    {
+        await _gate.WaitAsync(token);
+        try
+        {
+            if (_activeRun == null) return;
+            var path = Path.Combine(RunDirectory(_activeRun.Id), "state");
+            if (!File.Exists(path)) return;
+            var state = (await File.ReadAllTextAsync(path, token)).Trim();
+            if (state != _activeRun.State && (state == "Finalizing" || _activeRun.State == "Preparing" && state == "Running"))
+            {
+                var updated = _activeRun with { State = state };
+                await SaveRunAsync(updated, token);
+                _activeRun = updated;
+            }
+        }
+        finally { _gate.Release(); }
     }
 
     internal static async Task<string> WriteSettingsAsync(string directory, int port, int grpcPort, CancellationToken token, string? sourcePath = null)
@@ -351,7 +374,7 @@ public sealed class WorkspaceRunService : IWorkspaceRunService, IHostedService
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    Task IHostedService.StartAsync(CancellationToken token) => Task.CompletedTask;
+    Task IHostedService.StartAsync(CancellationToken token) => EnsureInitializedAsync(token);
 
     async Task IHostedService.StopAsync(CancellationToken token)
     {

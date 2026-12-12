@@ -7,29 +7,31 @@ using LPS.UI.Core.Web.Models;
 
 namespace LPS.UI.Core.Web.Services;
 
-public sealed class WorkspacePlanService : IWorkspacePlanService
+public sealed class WorkspacePlanService : IWorkspacePlanService, IDisposable
 {
     private readonly string _directory;
+    private readonly IWorkspaceMetadataStore _metadata;
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
-    public WorkspacePlanService(WorkspaceOptions options)
+    public WorkspacePlanService(WorkspaceOptions options, IWorkspaceMetadataStore metadata)
     {
+        _metadata = metadata;
         _directory = Path.Combine(Path.GetFullPath(options.DataDirectory), "plans");
         Directory.CreateDirectory(_directory);
     }
 
-    public async Task<IReadOnlyList<WorkspacePlan>> ListAsync(CancellationToken token)
-    {
-        var plans = new List<WorkspacePlan>();
-        foreach (var path in Directory.EnumerateFiles(_directory, "*.json"))
-        {
-            if (Guid.TryParse(Path.GetFileNameWithoutExtension(path), out var id))
-                plans.Add(await GetAsync(id, token));
-        }
-        return plans.OrderByDescending(plan => plan.UpdatedAt).ToArray();
-    }
+    public Task<WorkspacePage<WorkspacePlanSummary>> ListAsync(CancellationToken token, int limit = 20,
+        string? cursor = null, string? search = null, Guid? collectionId = null, bool unfiled = false)
+        => _metadata.ListPlansAsync(limit, cursor, search, collectionId, unfiled, token);
+
+    public Task<WorkspacePlanPreviews> PreviewAsync(IReadOnlyList<Guid> collectionIds, string? search, CancellationToken token)
+        => _metadata.PreviewPlansAsync(collectionIds, search, token);
 
     public async Task<WorkspacePlan> GetAsync(Guid id, CancellationToken token)
+        => (await ReadAsync(id, token)) with { CollectionId = await _metadata.GetPlanCollectionAsync(id, token) };
+
+    private async Task<WorkspacePlan> ReadAsync(Guid id, CancellationToken token)
     {
         var path = Path.Combine(_directory, $"{id}.json");
         if (!File.Exists(path))
@@ -57,18 +59,31 @@ public sealed class WorkspacePlanService : IWorkspacePlanService
             validation.Errors.Add(new ValidationFailure("Rounds", "Add at least one request to the plan."));
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
-        if (id.HasValue)
-            await GetAsync(id.Value, token);
-
-        var saved = new WorkspacePlan(id ?? Guid.NewGuid(), DateTimeOffset.UtcNow, plan);
-        var path = Path.Combine(_directory, $"{saved.Id}.json");
-        await WorkspaceJsonFile.WriteAsync(path, saved, JsonOptions, token);
-        return saved;
+        await _gate.WaitAsync(token);
+        try
+        {
+            if (id.HasValue) await GetAsync(id.Value, token);
+            var saved = new WorkspacePlan(id ?? Guid.NewGuid(), DateTimeOffset.UtcNow, plan);
+            var path = Path.Combine(_directory, $"{saved.Id}.json");
+            await _metadata.GetPlanCollectionAsync(saved.Id, token);
+            await WorkspaceJsonFile.WriteAsync(path, saved, JsonOptions, token);
+            await _metadata.SavePlanAsync(saved, token);
+            return saved with { CollectionId = await _metadata.GetPlanCollectionAsync(saved.Id, token) };
+        }
+        finally { _gate.Release(); }
     }
 
     public async Task DeleteAsync(Guid id, CancellationToken token)
     {
-        await GetAsync(id, token);
-        File.Delete(Path.Combine(_directory, $"{id}.json"));
+        await _gate.WaitAsync(token);
+        try
+        {
+            await GetAsync(id, token);
+            File.Delete(Path.Combine(_directory, $"{id}.json"));
+            await _metadata.DeletePlanAsync(id, token);
+        }
+        finally { _gate.Release(); }
     }
+
+    public void Dispose() => _gate.Dispose();
 }

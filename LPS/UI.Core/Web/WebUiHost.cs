@@ -36,6 +36,7 @@ internal static class WebUiHost
         builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, port));
         builder.Services.AddSingleton(GetOptions(builder.Configuration));
         builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(90));
+        builder.Services.AddSingleton<IWorkspaceMetadataStore, WorkspaceMetadataStore>();
         builder.Services.AddSingleton<IWorkspacePlanService, WorkspacePlanService>();
         builder.Services.AddSingleton<IWorkspacePlanDefaultsService, WorkspacePlanDefaultsService>();
         builder.Services.AddSingleton<IWorkspaceCollectionService, WorkspaceCollectionService>();

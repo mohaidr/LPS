@@ -1,6 +1,7 @@
 using LPS.UI.Core.Web.Models;
 using LPS.UI.Core.Web.Services;
 using Microsoft.AspNetCore.Mvc;
+using System.ComponentModel.DataAnnotations;
 
 namespace LPS.UI.Core.Web.Controllers;
 
@@ -9,10 +10,11 @@ namespace LPS.UI.Core.Web.Controllers;
 [Produces("application/json")]
 public sealed class WorkspaceCollectionsController(IWorkspaceCollectionService collections) : ControllerBase
 {
-    /// <summary>Lists collections and their test memberships.</summary>
+    /// <summary>Lists up to 20 collections by default. Search also matches saved test names.</summary>
     [HttpGet]
-    public async Task<ActionResult<IReadOnlyList<WorkspaceCollection>>> List(CancellationToken token)
-        => Ok(await collections.ListAsync(token));
+    public async Task<ActionResult<WorkspacePage<WorkspaceCollection>>> List(CancellationToken token,
+        [FromQuery, Range(1, 50)] int limit = 20, [FromQuery] string? cursor = null, [FromQuery] string? search = null)
+        => Ok(await collections.ListAsync(token, limit, cursor, search));
 
     /// <summary>Gets a collection.</summary>
     [HttpGet("{id:guid}")]
@@ -44,6 +46,10 @@ public sealed class WorkspaceCollectionsController(IWorkspaceCollectionService c
 
     /// <summary>Moves a saved test into one collection, or to Unfiled when the destination is null.</summary>
     [HttpPut("membership/{planId:guid}")]
-    public async Task<ActionResult<IReadOnlyList<WorkspaceCollection>>> Move(Guid planId, MoveWorkspacePlanRequest request, CancellationToken token)
-        => Ok(await collections.MovePlanAsync(planId, request.CollectionId, token));
+    [ProducesResponseType(204)]
+    public async Task<IActionResult> Move(Guid planId, MoveWorkspacePlanRequest request, CancellationToken token)
+    {
+        await collections.MovePlanAsync(planId, request.CollectionId, token);
+        return NoContent();
+    }
 }

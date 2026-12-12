@@ -4,9 +4,10 @@ namespace LPS.UI.Core.Web.Services;
 
 public interface IWorkspaceCollectionService
 {
-    Task<IReadOnlyList<WorkspaceCollection>> ListAsync(CancellationToken token);
+    Task<WorkspacePage<WorkspaceCollection>> ListAsync(CancellationToken token, int limit = 20,
+        string? cursor = null, string? search = null);
     Task<WorkspaceCollection> GetAsync(Guid id, CancellationToken token);
     Task<WorkspaceCollection> SaveAsync(Guid? id, string name, CancellationToken token);
     Task DeleteAsync(Guid id, CancellationToken token);
-    Task<IReadOnlyList<WorkspaceCollection>> MovePlanAsync(Guid planId, Guid? collectionId, CancellationToken token);
+    Task MovePlanAsync(Guid planId, Guid? collectionId, CancellationToken token);
 }

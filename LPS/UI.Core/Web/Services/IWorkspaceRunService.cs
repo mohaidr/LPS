@@ -4,7 +4,8 @@ namespace LPS.UI.Core.Web.Services;
 
 public interface IWorkspaceRunService
 {
-    Task<IReadOnlyList<WorkspaceRun>> ListAsync(CancellationToken token);
+    Task<WorkspacePage<WorkspaceRunSummary>> ListAsync(CancellationToken token, int limit = 20,
+        string? cursor = null, string? search = null, string? status = null);
     Task<WorkspaceRunDetails> GetAsync(Guid id, CancellationToken token);
     Task<Stream> OpenLogAsync(Guid id, CancellationToken token);
     Task<WorkspaceRun> StartAsync(Guid planId, CancellationToken token, IReadOnlyList<string>? roundNames = null,

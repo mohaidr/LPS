@@ -1,6 +1,7 @@
 using LPS.UI.Core.Web.Models;
 using LPS.UI.Core.Web.Services;
 using Microsoft.AspNetCore.Mvc;
+using System.ComponentModel.DataAnnotations;
 
 namespace LPS.UI.Core.Web.Controllers;
 
@@ -10,8 +11,10 @@ namespace LPS.UI.Core.Web.Controllers;
 public sealed class WorkspaceRunsController(IWorkspaceRunService runs) : ControllerBase
 {
     [HttpGet]
-    public async Task<ActionResult<IReadOnlyList<WorkspaceRun>>> List(CancellationToken token)
-        => Ok(await runs.ListAsync(token));
+    public async Task<ActionResult<WorkspacePage<WorkspaceRunSummary>>> List(CancellationToken token,
+        [FromQuery, Range(1, 50)] int limit = 20, [FromQuery] string? cursor = null, [FromQuery] string? search = null,
+        [FromQuery, RegularExpression("Preparing|Running|Stopping|Finalizing|Completed|Failed|Cancelled|Interrupted")] string? status = null)
+        => Ok(await runs.ListAsync(token, limit, cursor, search, status));
 
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<WorkspaceRunDetails>> Get(Guid id, CancellationToken token)

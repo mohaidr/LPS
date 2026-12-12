@@ -42,6 +42,8 @@ public class WorkspaceServiceTests : IDisposable
     private readonly string _directory = Path.Combine(Path.GetTempPath(), $"lps-workspace-tests-{Guid.NewGuid():N}");
 
     private WorkspaceOptions Options => new(_directory, Path.Combine(_directory, "missing-runner.dll"));
+    private WorkspaceMetadataStore? _metadata;
+    private WorkspaceMetadataStore Metadata => _metadata ??= new(Options);
 
     [Fact]
     public async Task JsonFiles_CancelledWriteKeepsTheOriginalAndRemovesTemporaryFiles()
@@ -298,8 +300,8 @@ public class WorkspaceServiceTests : IDisposable
                 URL = "https://example.test", HttpMethod = "GET", ClientCertificatePath = result.ClientCertificatePath, ClientCertificatePassword = "test-password"
             } } }
         } } };
-        var saved = await new WorkspacePlanService(Options).SaveAsync(null, plan, CancellationToken.None);
-        var reopened = await new WorkspacePlanService(Options).GetAsync(saved.Id, CancellationToken.None);
+        var saved = await new WorkspacePlanService(Options, Metadata).SaveAsync(null, plan, CancellationToken.None);
+        var reopened = await new WorkspacePlanService(Options, Metadata).GetAsync(saved.Id, CancellationToken.None);
         Assert.Equal(result.ClientCertificatePath, reopened.Plan.Rounds[0].Iterations[0].HttpRequest.ClientCertificatePath);
         Assert.Equal("test-password", reopened.Plan.Rounds[0].Iterations[0].HttpRequest.ClientCertificatePassword);
     }
@@ -892,12 +894,233 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Plans_PageEachScopeAndPreviewTwentyWithoutReadingDefinitions()
+    {
+        var service = new WorkspacePlanService(Options, Metadata);
+        var collections = new WorkspaceCollectionService(Metadata);
+        var collection = await collections.SaveAsync(null, "Payments", CancellationToken.None);
+        var started = DateTimeOffset.UtcNow;
+        var saved = new List<WorkspacePlan>();
+        foreach (var unfiled in new[] { false, true })
+            for (var index = 0; index < 45; index++)
+            {
+                var plan = CreatePlan();
+                plan.Name = $"{(unfiled ? "Unfiled" : "Filed")} {index:D2}";
+                var item = await service.SaveAsync(null, plan, CancellationToken.None);
+                plan.Name += "%_";
+                await Metadata.SavePlanAsync(item with { UpdatedAt = started }, CancellationToken.None);
+                if (!unfiled) await collections.MovePlanAsync(item.Id, collection.Id, CancellationToken.None);
+                saved.Add(item);
+            }
+        foreach (var item in saved)
+            await File.WriteAllTextAsync(Path.Combine(_directory, "plans", $"{item.Id}.json"), "unreadable definition");
+        foreach (var unfiled in new[] { false, true })
+        {
+            var first = await service.ListAsync(CancellationToken.None, collectionId: unfiled ? null : collection.Id, unfiled: unfiled);
+            var second = await service.ListAsync(CancellationToken.None, cursor: first.NextCursor, collectionId: unfiled ? null : collection.Id, unfiled: unfiled);
+            var third = await service.ListAsync(CancellationToken.None, cursor: second.NextCursor, collectionId: unfiled ? null : collection.Id, unfiled: unfiled);
+            Assert.Equal(new[] { 20, 20, 5 }, new[] { first.Items.Count, second.Items.Count, third.Items.Count });
+            Assert.Equal(45, first.TotalCount);
+            Assert.Null(third.NextCursor);
+            var expected = saved.Where((_, index) => (index >= 45) == unfiled).Select(item => item.Id).Order();
+            Assert.Equal(expected, first.Items.Concat(second.Items).Concat(third.Items).Select(item => item.Id).Order());
+            Assert.All(first.Items, item => Assert.Equal(unfiled ? null : collection.Id, item.CollectionId));
+            Assert.False(JsonSerializer.SerializeToElement(first.Items[0], new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                .TryGetProperty("plan", out _));
+            var found = await service.ListAsync(CancellationToken.None, search: "44%_", collectionId: unfiled ? null : collection.Id, unfiled: unfiled);
+            Assert.Equal(1, found.TotalCount);
+            Assert.Single(found.Items);
+        }
+        var preview = await service.PreviewAsync(new[] { collection.Id }, null, CancellationToken.None);
+        Assert.Equal(90, preview.TotalCount);
+        Assert.All(preview.Groups, group => { Assert.Equal(20, group.Items.Count); Assert.Equal(45, group.TotalCount); });
+        Assert.Equal(20, (await service.PreviewAsync(new[] { collection.Id }, "Payments", CancellationToken.None))
+            .Groups.Single(group => group.CollectionId == collection.Id).Items.Count);
+        await collections.MovePlanAsync(saved[0].Id, null, CancellationToken.None);
+        Assert.Equal(46, (await service.ListAsync(CancellationToken.None, unfiled: true)).TotalCount);
+        await collections.DeleteAsync(collection.Id, CancellationToken.None);
+        Assert.Equal(90, (await service.ListAsync(CancellationToken.None, unfiled: true)).TotalCount);
+        await Assert.ThrowsAsync<ArgumentException>(() => service.ListAsync(CancellationToken.None, collectionId: collection.Id, unfiled: true));
+        await Assert.ThrowsAsync<KeyNotFoundException>(() => service.ListAsync(CancellationToken.None, collectionId: collection.Id));
+        await Assert.ThrowsAsync<ArgumentException>(() => service.ListAsync(CancellationToken.None, cursor: "invalid"));
+    }
+
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(21, true)]
+    public async Task Plans_LoadMoreOnlyWhenAnotherPlanExists(int count, bool more)
+    {
+        var service = new WorkspacePlanService(Options, Metadata);
+        for (var index = 0; index < count; index++)
+            await service.SaveAsync(null, CreatePlan(), CancellationToken.None);
+        var first = await service.ListAsync(CancellationToken.None, unfiled: true);
+        Assert.Equal(20, first.Items.Count);
+        Assert.Equal(count, first.TotalCount);
+        Assert.Equal(more, first.NextCursor != null);
+        if (more)
+        {
+            var last = await service.ListAsync(CancellationToken.None, cursor: first.NextCursor, unfiled: true);
+            Assert.Single(last.Items);
+            Assert.DoesNotContain(last.Items[0].Id, first.Items.Select(item => item.Id));
+            Assert.Null(last.NextCursor);
+        }
+    }
+
+    [Fact]
+    public async Task Plans_UpgradeExistingDatabaseOnceAndKeepMetadataCurrentAfterRenameAndDelete()
+    {
+        Directory.CreateDirectory(_directory);
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            $"Data Source={Path.Combine(_directory, "workspace.db")};Pooling=False"))
+        {
+            await connection.OpenAsync();
+            using var command = connection.CreateCommand();
+            command.CommandText = "CREATE TABLE metadata_migrations (name TEXT PRIMARY KEY); INSERT INTO metadata_migrations VALUES ('legacy-json-v1');";
+            await command.ExecuteNonQueryAsync();
+        }
+        var id = Guid.NewGuid();
+        var path = Path.Combine(_directory, "plans", $"{id}.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var legacy = new WorkspacePlan(id, DateTimeOffset.UtcNow, CreatePlan());
+        var original = JsonSerializer.Serialize(legacy, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        await File.WriteAllTextAsync(path, original);
+        var service = new WorkspacePlanService(Options, Metadata);
+        Assert.Equal(id, Assert.Single((await service.ListAsync(CancellationToken.None)).Items).Id);
+        Assert.Equal(original, await File.ReadAllTextAsync(path));
+        legacy.Plan.Name = "Renamed indexed plan";
+        await service.SaveAsync(id, legacy.Plan, CancellationToken.None);
+        Assert.Empty((await service.ListAsync(CancellationToken.None, search: "Workspace test")).Items);
+        Assert.Equal(id, Assert.Single((await service.ListAsync(CancellationToken.None, search: "Renamed")).Items).Id);
+        await File.WriteAllTextAsync(path, "not JSON");
+        using var restarted = new WorkspaceMetadataStore(Options);
+        Assert.Equal(id, Assert.Single((await new WorkspacePlanService(Options, restarted).ListAsync(CancellationToken.None)).Items).Id);
+        await File.WriteAllTextAsync(path, original);
+        await service.DeleteAsync(id, CancellationToken.None);
+        Assert.Empty((await service.ListAsync(CancellationToken.None)).Items);
+    }
+
+    [Fact]
+    public async Task Collections_PageBeyondTwentyAndKeepUnloadedMembershipAuthoritative()
+    {
+        var plans = new WorkspacePlanService(Options, Metadata);
+        var plan = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
+        var service = new WorkspaceCollectionService(Metadata);
+        var created = new List<WorkspaceCollection>();
+        for (var index = 0; index < 45; index++)
+            created.Add(await service.SaveAsync(null, $"Collection {index:D2}", CancellationToken.None));
+        await service.MovePlanAsync(plan.Id, created[^1].Id, CancellationToken.None);
+        var first = await service.ListAsync(CancellationToken.None);
+        Assert.Equal(20, first.Items.Count);
+        Assert.Equal(45, first.TotalCount);
+        Assert.Equal(created.Take(20).Select(item => item.Id), first.Items.Select(item => item.Id));
+        Assert.Equal(created[^1].Id, Assert.Single((await plans.ListAsync(CancellationToken.None)).Items).CollectionId);
+        var second = await service.ListAsync(CancellationToken.None, cursor: first.NextCursor);
+        var third = await service.ListAsync(CancellationToken.None, cursor: second.NextCursor);
+        Assert.Equal(20, second.Items.Count);
+        Assert.Equal(5, third.Items.Count);
+        Assert.Null(third.NextCursor);
+        Assert.Equal(created.Select(item => item.Id), first.Items.Concat(second.Items).Concat(third.Items).Select(item => item.Id));
+        var found = await service.ListAsync(CancellationToken.None, search: plan.Plan.Name);
+        Assert.Equal(created[^1].Id, Assert.Single(found.Items).Id);
+        Assert.Single(found.Items[0].PlanIds);
+        await service.MovePlanAsync(plan.Id, null, CancellationToken.None);
+        Assert.Null((await plans.GetAsync(plan.Id, CancellationToken.None)).CollectionId);
+    }
+
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(21, true)]
+    public async Task Metadata_PagingHasMoreOnlyWhenThereIsAnotherRow(int count, bool hasMore)
+    {
+        var plans = new WorkspacePlanService(Options, Metadata);
+        var collections = new WorkspaceCollectionService(Metadata);
+        var now = DateTimeOffset.UtcNow;
+        for (var index = 0; index < count; index++)
+        {
+            await collections.SaveAsync(null, $"Collection {index}", CancellationToken.None);
+            await Metadata.SaveRunAsync(new(Guid.NewGuid(), Guid.NewGuid(), $"Run {index}", "Completed", now,
+                now, 0, 8009, CreatePlan()), CancellationToken.None);
+        }
+        var collectionPage = await collections.ListAsync(CancellationToken.None);
+        var runPage = await Metadata.ListRunsAsync(20, null, null, null, CancellationToken.None);
+        Assert.Equal(20, collectionPage.Items.Count);
+        Assert.Equal(20, runPage.Items.Count);
+        Assert.Equal(hasMore, collectionPage.NextCursor != null);
+        Assert.Equal(hasMore, runPage.NextCursor != null);
+        if (hasMore)
+        {
+            var last = await Metadata.ListRunsAsync(20, runPage.NextCursor, null, null, CancellationToken.None);
+            Assert.Single(last.Items);
+            Assert.DoesNotContain(last.Items[0].Id, runPage.Items.Select(item => item.Id));
+            Assert.Null(last.NextCursor);
+        }
+    }
+
+    [Fact]
+    public async Task Metadata_ImportsLegacyOnceAndListsHistoryWithoutOpeningRunArtifacts()
+    {
+        Directory.CreateDirectory(_directory);
+        var collection = new WorkspaceCollection(Guid.NewGuid(), "Imported", new[] { Guid.NewGuid() });
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var collectionPath = Path.Combine(_directory, "collections.json");
+        var original = JsonSerializer.Serialize(new[] { collection }, json);
+        await File.WriteAllTextAsync(collectionPath, original);
+        var started = DateTimeOffset.UtcNow;
+        var ids = new List<Guid>();
+        for (var index = 0; index < 45; index++)
+        {
+            var id = Guid.NewGuid();
+            ids.Add(id);
+            var directory = Path.Combine(_directory, "runs", id.ToString());
+            Directory.CreateDirectory(directory);
+            var run = new WorkspaceRun(id, Guid.NewGuid(), index == 44 ? "Find literal %_" : $"Run {index}",
+                index == 44 ? "Failed" : "Completed", started, started, index == 44 ? 1 : 0, 8009, CreatePlan());
+            await File.WriteAllTextAsync(Path.Combine(directory, "run.json"), JsonSerializer.Serialize(run, json));
+        }
+        var plans = new WorkspacePlanService(Options, Metadata);
+        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
+        var first = await runs.ListAsync(CancellationToken.None);
+        Assert.Equal(original, await File.ReadAllTextAsync(collectionPath));
+        Assert.Equal(45, first.TotalCount);
+        Assert.False(JsonSerializer.SerializeToElement(first.Items[0], json).TryGetProperty("plan", out _));
+        var details = await runs.GetAsync(ids[0], CancellationToken.None);
+        Assert.Equal("Workspace test", details.Run.Plan.Name);
+        foreach (var id in ids)
+        {
+            await File.WriteAllTextAsync(Path.Combine(_directory, "runs", id.ToString(), "run.json"), "not JSON");
+            File.Delete(Path.Combine(_directory, "runs", id.ToString(), "plan.json"));
+        }
+        await File.WriteAllTextAsync(collectionPath, "not JSON");
+        using var restarted = new WorkspaceMetadataStore(Options);
+        var restoredRuns = new WorkspaceRunService(new WorkspacePlanService(Options, restarted), Options,
+            NullLogger<WorkspaceRunService>.Instance, restarted);
+        var restored = await restoredRuns.ListAsync(CancellationToken.None);
+        var second = await restoredRuns.ListAsync(CancellationToken.None, cursor: restored.NextCursor);
+        var third = await restoredRuns.ListAsync(CancellationToken.None, cursor: second.NextCursor);
+        Assert.Equal(ids.Order(), restored.Items.Concat(second.Items).Concat(third.Items).Select(item => item.Id).Order());
+        Assert.Equal(5, third.Items.Count);
+        Assert.Null(third.NextCursor);
+        var found = await restoredRuns.ListAsync(CancellationToken.None, search: "%_", status: "Failed");
+        Assert.Equal(ids[^1], Assert.Single(found.Items).Id);
+        Assert.Empty((await restoredRuns.ListAsync(CancellationToken.None, search: "%_", status: "Completed")).Items);
+        Assert.Equal(collection.PlanIds, (await restarted.GetCollectionAsync(collection.Id, CancellationToken.None)).PlanIds);
+    }
+
+    [Fact]
+    public async Task Metadata_RejectsInvalidPageInputs()
+    {
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => Metadata.ListRunsAsync(51, null, null, null, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => Metadata.ListRunsAsync(20, "bad cursor", null, null, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(() => Metadata.ListCollectionsAsync(20, "-1", null, CancellationToken.None));
+    }
+
+    [Fact]
     public async Task Collections_PersistMoveRenameAndRemoveWithoutChangingTests()
     {
-        var plans = new WorkspacePlanService(Options);
+        var plans = new WorkspacePlanService(Options, Metadata);
         var test = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
         var original = await File.ReadAllTextAsync(Path.Combine(_directory, "plans", $"{test.Id}.json"));
-        using var service = new WorkspaceCollectionService(Options, plans);
+        var service = new WorkspaceCollectionService(Metadata);
         var first = await service.SaveAsync(null, " Payments ", CancellationToken.None);
         var second = await service.SaveAsync(null, "Accounts", CancellationToken.None);
         await service.MovePlanAsync(test.Id, first.Id, CancellationToken.None);
@@ -905,15 +1128,16 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Empty((await service.GetAsync(first.Id, CancellationToken.None)).PlanIds);
         Assert.Equal(new[] { test.Id }, (await service.GetAsync(second.Id, CancellationToken.None)).PlanIds);
         await service.SaveAsync(second.Id, "Renamed", CancellationToken.None);
-        using var restored = new WorkspaceCollectionService(Options, plans);
+        var restored = new WorkspaceCollectionService(Metadata);
         var collection = await restored.GetAsync(second.Id, CancellationToken.None);
         Assert.Equal("Renamed", collection.Name);
         Assert.Equal(new[] { test.Id }, collection.PlanIds);
         await service.MovePlanAsync(test.Id, null, CancellationToken.None);
-        Assert.All(await service.ListAsync(CancellationToken.None), item => Assert.Empty(item.PlanIds));
+        Assert.All((await service.ListAsync(CancellationToken.None)).Items, item => Assert.Empty(item.PlanIds));
         await service.MovePlanAsync(test.Id, second.Id, CancellationToken.None);
         await service.DeleteAsync(second.Id, CancellationToken.None);
-        Assert.Single(await service.ListAsync(CancellationToken.None));
+        Assert.Single((await service.ListAsync(CancellationToken.None)).Items);
+        Assert.Null((await plans.GetAsync(test.Id, CancellationToken.None)).CollectionId);
         Assert.Equal("Payments", (await service.GetAsync(first.Id, CancellationToken.None)).Name);
         Assert.Equal(original, await File.ReadAllTextAsync(Path.Combine(_directory, "plans", $"{test.Id}.json")));
         Assert.Empty(Directory.EnumerateFiles(_directory, "*.tmp"));
@@ -922,9 +1146,9 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Collections_RejectInvalidNamesAndMissingDestinationsWithoutLosingMembership()
     {
-        var plans = new WorkspacePlanService(Options);
+        var plans = new WorkspacePlanService(Options, Metadata);
         var test = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
-        using var service = new WorkspaceCollectionService(Options, plans);
+        var service = new WorkspaceCollectionService(Metadata);
         var collection = await service.SaveAsync(null, "Payments", CancellationToken.None);
         await service.MovePlanAsync(test.Id, collection.Id, CancellationToken.None);
         await Assert.ThrowsAsync<ArgumentException>(() => service.SaveAsync(null, "  ", CancellationToken.None));
@@ -933,22 +1157,22 @@ public class WorkspaceServiceTests : IDisposable
         await Assert.ThrowsAsync<KeyNotFoundException>(() => service.MovePlanAsync(test.Id, Guid.NewGuid(), CancellationToken.None));
         await Assert.ThrowsAsync<KeyNotFoundException>(() => service.MovePlanAsync(Guid.NewGuid(), collection.Id, CancellationToken.None));
         Assert.Equal(new[] { test.Id }, (await service.GetAsync(collection.Id, CancellationToken.None)).PlanIds);
-        Assert.Single(await service.ListAsync(CancellationToken.None));
+        Assert.Single((await service.ListAsync(CancellationToken.None)).Items);
     }
 
     [Fact]
     public async Task Collections_ConcurrentMovesRetainEveryTestAndOneMembershipPerTest()
     {
-        var plans = new WorkspacePlanService(Options);
+        var plans = new WorkspacePlanService(Options, Metadata);
         var tests = await Task.WhenAll(Enumerable.Range(0, 5).Select(_ => plans.SaveAsync(null, CreatePlan(), CancellationToken.None)));
-        using var service = new WorkspaceCollectionService(Options, plans);
+        var service = new WorkspaceCollectionService(Metadata);
         var first = await service.SaveAsync(null, "First", CancellationToken.None);
         var second = await service.SaveAsync(null, "Second", CancellationToken.None);
         await Task.WhenAll(tests.SelectMany(test => new[] {
             service.MovePlanAsync(test.Id, first.Id, CancellationToken.None),
             service.MovePlanAsync(test.Id, second.Id, CancellationToken.None)
         }));
-        var memberships = (await service.ListAsync(CancellationToken.None)).SelectMany(item => item.PlanIds).ToArray();
+        var memberships = (await service.ListAsync(CancellationToken.None)).Items.SelectMany(item => item.PlanIds).ToArray();
         Assert.Equal(tests.Length, memberships.Length);
         Assert.Equal(tests.Select(item => item.Id).Order(), memberships.Order());
     }
@@ -956,7 +1180,7 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Plans_RejectMissingRequestAndEmptyRound()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var invalid = CreatePlan();
         invalid.Rounds[0].Iterations[0].HttpRequest = null!;
         await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(null, invalid, CancellationToken.None));
@@ -964,18 +1188,18 @@ public class WorkspaceServiceTests : IDisposable
         await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(null, invalid, CancellationToken.None));
         invalid.Rounds = null!;
         await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(null, invalid, CancellationToken.None));
-        Assert.Empty(await service.ListAsync(CancellationToken.None));
+        Assert.Empty((await service.ListAsync(CancellationToken.None)).Items);
     }
 
     [Fact]
     public async Task Plans_PersistAcrossServiceInstancesAndSupportUpdateAndDelete()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var created = await service.SaveAsync(null, CreatePlan(), CancellationToken.None);
-        var restored = await new WorkspacePlanService(Options).GetAsync(created.Id, CancellationToken.None);
+        var restored = await new WorkspacePlanService(Options, Metadata).GetAsync(created.Id, CancellationToken.None);
         Assert.Equal("Workspace test", restored.Plan.Name);
         Assert.Equal("true", restored.Plan.Rounds[0].RunClientsSequentially);
-        Assert.Single(await service.ListAsync(CancellationToken.None));
+        Assert.Single((await service.ListAsync(CancellationToken.None)).Items);
 
         restored.Plan.Name = "Updated test";
         var updated = await service.SaveAsync(created.Id, restored.Plan, CancellationToken.None);
@@ -983,14 +1207,14 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal("Updated test", (await service.GetAsync(created.Id, CancellationToken.None)).Plan.Name);
 
         await service.DeleteAsync(created.Id, CancellationToken.None);
-        Assert.Empty(await service.ListAsync(CancellationToken.None));
+        Assert.Empty((await service.ListAsync(CancellationToken.None)).Items);
         await Assert.ThrowsAsync<KeyNotFoundException>(() => service.GetAsync(created.Id, CancellationToken.None));
     }
 
     [Fact]
     public async Task Plans_PersistRampDurationAndRejectConflictingArrivalDelay()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var plan = CreatePlan();
         var round = plan.Rounds[0];
         round.RunClientsSequentially = "false";
@@ -1000,7 +1224,7 @@ public class WorkspaceServiceTests : IDisposable
             JsonSerializer.Serialize(new SaveWorkspacePlanRequest { Plan = plan }, options), options)!;
 
         var saved = await service.SaveAsync(null, request.Plan, CancellationToken.None);
-        var loaded = await new WorkspacePlanService(Options).GetAsync(saved.Id, CancellationToken.None);
+        var loaded = await new WorkspacePlanService(Options, Metadata).GetAsync(saved.Id, CancellationToken.None);
         Assert.Equal("1.4271294", loaded.Plan.Rounds[0].RampDuration);
         Assert.Null(loaded.Plan.Rounds[0].ArrivalDelay);
 
@@ -1013,7 +1237,7 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Plans_PersistStageRampDurationAndRejectConflictingTiming()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var plan = CreatePlan();
         plan.Rounds[0].RunClientsSequentially = "false";
         plan.Rounds[0].Stages = [
@@ -1024,7 +1248,7 @@ public class WorkspaceServiceTests : IDisposable
         var request = JsonSerializer.Deserialize<SaveWorkspacePlanRequest>(
             JsonSerializer.Serialize(new SaveWorkspacePlanRequest { Plan = plan }, options), options)!;
         var saved = await service.SaveAsync(null, request.Plan, CancellationToken.None);
-        var restored = await new WorkspacePlanService(Options).GetAsync(saved.Id, CancellationToken.None);
+        var restored = await new WorkspacePlanService(Options, Metadata).GetAsync(saved.Id, CancellationToken.None);
         Assert.Equal("1.4271294", restored.Plan.Rounds[0].Stages[1].RampDuration);
         Assert.Null(restored.Plan.Rounds[0].Stages[1].ArrivalDelay);
         restored.Plan.Rounds[0].Stages[1].ArrivalDelay = "0";
@@ -1035,7 +1259,7 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Plans_SaveAndReloadPreserveAdvancedFieldsAcrossWorkspaceJson()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         var plan = CreatePlan();
         plan.Variables.Add(new VariableDto { Name = "Enabled", Value = "true", As = "Boolean" });
@@ -1090,13 +1314,13 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Plans_RejectInvalidAndEmptyPlansWithoutWritingFiles()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var invalid = CreatePlan();
         invalid.Name = "../escape";
         await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(null, invalid, CancellationToken.None));
         await Assert.ThrowsAsync<ValidationException>(() => service.SaveAsync(null,
             new PlanDto { Name = "Empty" }, CancellationToken.None));
-        Assert.Empty(await service.ListAsync(CancellationToken.None));
+        Assert.Empty((await service.ListAsync(CancellationToken.None)).Items);
     }
 
     [Theory]
@@ -1106,7 +1330,7 @@ public class WorkspaceServiceTests : IDisposable
     [InlineData("YAML", "yaml")]
     public async Task Plans_ExportFormatsPreservePlanAndStorage(string? requestedFormat, string expectedFormat)
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var plan = CreatePlan();
         plan.Rounds[0].Iterations[0].HttpRequest.HttpMethod = "POST";
         plan.Rounds[0].Iterations[0].HttpRequest.Payload = new() { Type = Payload.PayloadType.Raw, Raw = "{\"message\":\"caf\u00e9\"}" };
@@ -1127,7 +1351,7 @@ public class WorkspaceServiceTests : IDisposable
             : SerializationHelper.Deserialize<PlanDto>(content);
         Assert.Equal(SerializationHelper.Serialize(plan), SerializationHelper.Serialize(restored));
         Assert.Equal(original, await File.ReadAllBytesAsync(path));
-        Assert.Single(await service.ListAsync(CancellationToken.None));
+        Assert.Single((await service.ListAsync(CancellationToken.None)).Items);
     }
 
     [Theory]
@@ -1148,7 +1372,7 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Plans_ExportUnknownIdPreservesNotFoundBehavior()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var controller = new WorkspacePlansController(service, new HarImportService());
         await Assert.ThrowsAsync<KeyNotFoundException>(() => controller.Export(Guid.NewGuid(), CancellationToken.None, "yaml"));
     }
@@ -1156,9 +1380,9 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Plans_UpdateUnknownIdDoesNotCreatePlan()
     {
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         await Assert.ThrowsAsync<KeyNotFoundException>(() => service.SaveAsync(Guid.NewGuid(), CreatePlan(), CancellationToken.None));
-        Assert.Empty(await service.ListAsync(CancellationToken.None));
+        Assert.Empty((await service.ListAsync(CancellationToken.None)).Items);
     }
 
     [Fact]
@@ -1169,13 +1393,13 @@ public class WorkspaceServiceTests : IDisposable
         Directory.CreateDirectory(runDirectory);
         var run = new WorkspaceRun(id, Guid.NewGuid(), "Original run", "Running", DateTimeOffset.UtcNow, null, null, 8009, CreatePlan());
         await File.WriteAllTextAsync(Path.Combine(runDirectory, "run.json"), JsonSerializer.Serialize(run, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         var restored = await service.GetAsync(id, CancellationToken.None);
 
         Assert.Equal("Interrupted", restored.Run.State);
         Assert.Equal("Workspace test", restored.Run.Plan.Name);
-        Assert.Single(await service.ListAsync(CancellationToken.None));
+        Assert.Single((await service.ListAsync(CancellationToken.None)).Items);
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.StopAsync(id, CancellationToken.None));
     }
 
@@ -1197,7 +1421,7 @@ public class WorkspaceServiceTests : IDisposable
         var path = Path.Combine(directory, configuredPath ?? Path.Combine("logs", "lps-logs.log"));
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await File.WriteAllTextAsync(path, "Full engine log, not stdout.");
-        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         var result = await new WorkspaceRunsController(service).Log(id, CancellationToken.None);
 
@@ -1222,7 +1446,7 @@ public class WorkspaceServiceTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"),
             JsonSerializer.Serialize(new { LPSAppSettings = new { FileLogger = new { LogFilePath = "lps.log", DisableFileLogging = disabled } } }));
         if (createLog) await File.WriteAllTextAsync(Path.Combine(directory, "lps.log"), "Not this run's output.");
-        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         var error = await Assert.ThrowsAsync<KeyNotFoundException>(() => service.OpenLogAsync(id, CancellationToken.None));
         Assert.Contains(disabled ? "disabled" : "No LPS log", error.Message);
@@ -1242,7 +1466,7 @@ public class WorkspaceServiceTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"),
             JsonSerializer.Serialize(new { LPSAppSettings = new { FileLogger = new { LogFilePath = "../other-run.log" } } }));
         await File.WriteAllTextAsync(Path.Combine(_directory, "runs", "other-run.log"), "External file");
-        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => service.OpenLogAsync(id, CancellationToken.None));
     }
@@ -1250,13 +1474,13 @@ public class WorkspaceServiceTests : IDisposable
     [Fact]
     public async Task Runs_RejectUnavailableRunnerWithoutCreatingRun()
     {
-        var plans = new WorkspacePlanService(Options);
+        var plans = new WorkspacePlanService(Options, Metadata);
         var saved = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
-        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance);
+        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => runs.StartAsync(saved.Id, CancellationToken.None));
 
-        Assert.Empty(await runs.ListAsync(CancellationToken.None));
+        Assert.Empty((await runs.ListAsync(CancellationToken.None)).Items);
         await Assert.ThrowsAsync<KeyNotFoundException>(() => runs.GetAsync(Guid.NewGuid(), CancellationToken.None));
     }
 
@@ -1270,13 +1494,13 @@ public class WorkspaceServiceTests : IDisposable
     [MemberData(nameof(InvalidRoundSelections))]
     public async Task Runs_RejectInvalidRoundSelectionBeforeCreatingRun(string[] roundNames)
     {
-        var plans = new WorkspacePlanService(Options);
+        var plans = new WorkspacePlanService(Options, Metadata);
         var saved = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
-        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance);
+        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         await Assert.ThrowsAsync<ArgumentException>(() => runs.StartAsync(saved.Id, CancellationToken.None, roundNames));
 
-        Assert.Empty(await runs.ListAsync(CancellationToken.None));
+        Assert.Empty((await runs.ListAsync(CancellationToken.None)).Items);
         Assert.Empty(Directory.GetDirectories(Path.Combine(_directory, "runs")));
     }
 
@@ -1341,7 +1565,7 @@ public class WorkspaceServiceTests : IDisposable
             catch (ObjectDisposedException) when (!target.IsListening) { }
         });
         var options = Options with { RunnerAssemblyPath = typeof(WorkspaceRunService).Assembly.Location };
-        var plans = new WorkspacePlanService(options);
+        var plans = new WorkspacePlanService(options, Metadata);
         var plan = CreatePlan();
         plan.Variables = [new() { Name = "Target", Value = "global" }, new() { Name = "Fallback", Value = "inherited" }];
         plan.Environments = [new() { Name = "Local env & QA", Variables = [new() { Name = "Target", Value = "local" }] }];
@@ -1362,7 +1586,7 @@ public class WorkspaceServiceTests : IDisposable
             }).ToList()
         }).ToList();
         var saved = await plans.SaveAsync(null, plan, CancellationToken.None);
-        var runs = new WorkspaceRunService(plans, options, NullLogger<WorkspaceRunService>.Instance);
+        var runs = new WorkspaceRunService(plans, options, NullLogger<WorkspaceRunService>.Instance, Metadata);
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
@@ -1389,7 +1613,7 @@ public class WorkspaceServiceTests : IDisposable
             Assert.Equal(environmentName == null ? null : "Local env & QA", details.Run.EnvironmentName);
             Assert.Equal(3, details.Run.Plan.Rounds.Count);
             Assert.Equal(3, (await plans.GetAsync(saved.Id, timeout.Token)).Plan.Rounds.Count);
-            var restored = await new WorkspaceRunService(plans, options, NullLogger<WorkspaceRunService>.Instance).GetAsync(started.Id, timeout.Token);
+            var restored = await new WorkspaceRunService(plans, options, NullLogger<WorkspaceRunService>.Instance, Metadata).GetAsync(started.Id, timeout.Token);
             Assert.Equal(details.Run.RoundNames, restored.Run.RoundNames);
             Assert.Equal(details.Run.EnvironmentName, restored.Run.EnvironmentName);
             Assert.Equal("global", restored.Run.Plan.Variables[0].Value);
@@ -1421,7 +1645,7 @@ public class WorkspaceServiceTests : IDisposable
             await File.WriteAllTextAsync(Path.Combine(metricDirectory, "Request_Windowed_Throughput.json"),
                 "[{\"WindowSequence\":1,\"Metric\":{\"RequestsCount\":3}},{\"WindowSequence\":2,\"Metric\":{\"RequestsCount\":7}}]");
         }
-        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
 
         var details = await service.GetAsync(id, CancellationToken.None);
 
@@ -1450,7 +1674,7 @@ public class WorkspaceServiceTests : IDisposable
             "[{\"HostKey\":{\"Scheme\":\"https\",\"Host\":\"example.com\",\"Port\":443},\"ExecutionStatus\":\"Completed\",\"IsFinal\":true,\"Throughput\":{\"RequestsCount\":10},\"Duration\":{\"TotalTime\":{\"P95\":42}}}]");
         await File.WriteAllTextAsync(Path.Combine(metricDirectory, "1_Windowed_Host.json"), "[{\"WindowSequence\":1}]");
 
-        var service = new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance);
+        var service = new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
         var details = await service.GetAsync(id, CancellationToken.None);
         var snapshot = Assert.Single(details.Metrics).Snapshot;
 
@@ -1459,7 +1683,7 @@ public class WorkspaceServiceTests : IDisposable
         Assert.True(snapshot.GetProperty("IsFinal").GetBoolean());
         Assert.Equal(10, snapshot.GetProperty("Throughput").GetProperty("RequestsCount").GetInt32());
         Assert.Equal(42, snapshot.GetProperty("Duration").GetProperty("TotalTime").GetProperty("P95").GetInt32());
-        var restored = await new WorkspaceRunService(new WorkspacePlanService(Options), Options, NullLogger<WorkspaceRunService>.Instance).GetAsync(id, CancellationToken.None);
+        var restored = await new WorkspaceRunService(new WorkspacePlanService(Options, Metadata), Options, NullLogger<WorkspaceRunService>.Instance, Metadata).GetAsync(id, CancellationToken.None);
         Assert.Equal(snapshot.GetRawText(), Assert.Single(restored.Metrics).Snapshot.GetRawText());
     }
 
@@ -1475,7 +1699,7 @@ public class WorkspaceServiceTests : IDisposable
             new() { Name = "Login", URL = "/login", HttpMethod = "POST", CaptureEveryResponse = "false", Capture = new() { To = "Login", As = "Json" } },
             new() { Name = "Cart", URL = "/cart", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "Bearer ${Login.Body.token}" } }
         };
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
 
         var saved = await service.SaveAsync(null, plan, CancellationToken.None);
         var reloaded = await service.GetAsync(saved.Id, CancellationToken.None);
@@ -1503,7 +1727,7 @@ public class WorkspaceServiceTests : IDisposable
         iteration.BaseUrl = "https://example.com";
         iteration.HttpRequest = null;
         iteration.HttpRequests = new() { new() { URL = path, HttpMethod = "GET" } };
-        await Assert.ThrowsAsync<ValidationException>(() => new WorkspacePlanService(Options).SaveAsync(null, plan, CancellationToken.None));
+        await Assert.ThrowsAsync<ValidationException>(() => new WorkspacePlanService(Options, Metadata).SaveAsync(null, plan, CancellationToken.None));
     }
 
     [Theory]
@@ -1523,7 +1747,7 @@ public class WorkspaceServiceTests : IDisposable
             new() { Name = "Login", URL = firstUrl, HttpMethod = "GET" },
             new() { Name = "Cart", URL = "https://other.example/cart?item=1", HttpMethod = "GET" }
         };
-        var service = new WorkspacePlanService(Options);
+        var service = new WorkspacePlanService(Options, Metadata);
         var saved = await service.SaveAsync(null, plan, CancellationToken.None);
         var restored = await service.GetAsync(saved.Id, CancellationToken.None);
         Assert.Equal(roundBaseUrl, restored.Plan.Rounds[0].BaseUrl);
@@ -1720,13 +1944,13 @@ public class WorkspaceServiceTests : IDisposable
     [InlineData("Missing")]
     public async Task Environments_UnknownSelectionsFailBeforePreviewOrRun(string name)
     {
-        var plans = new WorkspacePlanService(Options);
+        var plans = new WorkspacePlanService(Options, Metadata);
         var saved = await plans.SaveAsync(null, CreatePlan(), CancellationToken.None);
-        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance);
+        var runs = new WorkspaceRunService(plans, Options, NullLogger<WorkspaceRunService>.Instance, Metadata);
         var runFailure = await Assert.ThrowsAsync<ValidationException>(() =>
             runs.StartAsync(saved.Id, CancellationToken.None, environmentName: name));
         Assert.Contains(runFailure.Errors, failure => failure.PropertyName == "EnvironmentName");
-        Assert.Empty(await runs.ListAsync(CancellationToken.None));
+        Assert.Empty((await runs.ListAsync(CancellationToken.None)).Items);
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
         using var client = new HttpClient(handler.Object, disposeHandler: false);
         var previewFailure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(
@@ -1762,7 +1986,7 @@ public class WorkspaceServiceTests : IDisposable
         var plan = CreatePlan();
         plan.Environments = [new() { Name = "Dev" }, new() { Name = "dev" }];
         var failure = await Assert.ThrowsAsync<ValidationException>(() =>
-            new WorkspacePlanService(Options).SaveAsync(null, plan, CancellationToken.None));
+            new WorkspacePlanService(Options, Metadata).SaveAsync(null, plan, CancellationToken.None));
         Assert.Contains(failure.Errors, error => error.PropertyName == "Environments");
         using var client = new HttpClient(new Mock<HttpMessageHandler>(MockBehavior.Strict).Object, disposeHandler: false);
         failure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(
@@ -1846,6 +2070,7 @@ public class WorkspaceServiceTests : IDisposable
 
     public void Dispose()
     {
+        _metadata?.Dispose();
         if (Directory.Exists(_directory))
             Directory.Delete(_directory, recursive: true);
     }

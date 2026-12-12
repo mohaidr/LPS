@@ -2,6 +2,7 @@ using LPS.Infrastructure.Common;
 using LPS.UI.Core.Web.Models;
 using LPS.UI.Core.Web.Services;
 using Microsoft.AspNetCore.Mvc;
+using System.ComponentModel.DataAnnotations;
 
 namespace LPS.UI.Core.Web.Controllers;
 
@@ -11,8 +12,16 @@ namespace LPS.UI.Core.Web.Controllers;
 public sealed class WorkspacePlansController(IWorkspacePlanService plans, IHarImportService harImport) : ControllerBase
 {
     [HttpGet]
-    public async Task<ActionResult<IReadOnlyList<WorkspacePlan>>> List(CancellationToken token)
-        => Ok(await plans.ListAsync(token));
+    public async Task<ActionResult<WorkspacePage<WorkspacePlanSummary>>> List(CancellationToken token,
+        [FromQuery, Range(1, 50)] int limit = 20, [FromQuery] string? cursor = null, [FromQuery] string? search = null,
+        [FromQuery] Guid? collectionId = null, [FromQuery] bool unfiled = false)
+        => Ok(await plans.ListAsync(token, limit, cursor, search, collectionId, unfiled));
+
+    /// <summary>Loads only the first 20 plan summaries per requested collection and Unfiled.</summary>
+    [HttpGet("preview")]
+    public async Task<ActionResult<WorkspacePlanPreviews>> Preview(CancellationToken token,
+        [FromQuery] Guid[] collectionIds, [FromQuery] string? search = null)
+        => Ok(await plans.PreviewAsync(collectionIds, search, token));
 
     [HttpGet("{id:guid}")]
     public async Task<ActionResult<WorkspacePlan>> Get(Guid id, CancellationToken token)

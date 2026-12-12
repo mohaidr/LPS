@@ -2,8 +2,46 @@
 @collectionId = 00000000-0000-0000-0000-000000000001
 @planId = 00000000-0000-0000-0000-000000000002
 
-### List collections
-GET {{baseUrl}}/api/workspace/collections
+### First 20 collections: items, totalCount, nextCursor (null when there are no more)
+GET {{baseUrl}}/api/workspace/collections?limit=20
+X-LPS-Workspace: 1
+
+### Next page; replace 20 with the returned nextCursor
+GET {{baseUrl}}/api/workspace/collections?limit=20&cursor=20
+X-LPS-Workspace: 1
+
+### Search all collections, including their saved test names, before paging
+GET {{baseUrl}}/api/workspace/collections?limit=20&search=Payment
+X-LPS-Workspace: 1
+
+### Run history metadata only; snapshots, logs, and metrics stay on disk
+# Existing collections.json and runs/*/run.json are imported once into workspace.db.
+# Legacy files are retained; subsequent metadata reads/writes use SQLite.
+GET {{baseUrl}}/api/workspace/runs?limit=20
+X-LPS-Workspace: 1
+
+### First 20 plan summaries in this collection; no full plan definitions are read
+GET {{baseUrl}}/api/workspace/plans?collectionId={{collectionId}}&limit=20
+X-LPS-Workspace: 1
+
+### Search all plans in this collection; URL-encode returned nextCursor for Load more
+GET {{baseUrl}}/api/workspace/plans?collectionId={{collectionId}}&limit=20&search=Payment
+X-LPS-Workspace: 1
+
+### Sidebar previews: up to 20 summaries per collection and Unfiled, plus each total
+GET {{baseUrl}}/api/workspace/plans/preview?collectionIds={{collectionId}}
+X-LPS-Workspace: 1
+
+### Invalid mixed scope (400)
+GET {{baseUrl}}/api/workspace/plans?collectionId={{collectionId}}&unfiled=true
+X-LPS-Workspace: 1
+
+### Filter the full history; URL-encode nextCursor when requesting its next page
+GET {{baseUrl}}/api/workspace/runs?limit=20&status=Completed&search=Payment
+X-LPS-Workspace: 1
+
+### Invalid page size (400)
+GET {{baseUrl}}/api/workspace/collections?limit=51
 X-LPS-Workspace: 1
 
 ### Create a collection; use the returned id below
@@ -24,7 +62,7 @@ Content-Type: application/json
 
 { "name": "Payment APIs" }
 
-### Move an existing saved test to the collection
+### Move an existing saved test to the collection (204; does not return all collections)
 PUT {{baseUrl}}/api/workspace/collections/membership/{{planId}}
 X-LPS-Workspace: 1
 Content-Type: application/json

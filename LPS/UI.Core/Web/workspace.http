@@ -12,8 +12,26 @@ X-LPS-Workspace: 1
 POST {{baseUrl}}/api/workspace/host/stop?instanceId={{hostInstanceId}}
 X-LPS-Workspace: 1
 
-### List saved plans
-GET {{baseUrl}}/api/workspace/plans
+### First 20 saved plan summaries (no request definitions); follow nextCursor for more
+# Existing plans/*.json are indexed once into workspace.db; definitions remain files.
+GET {{baseUrl}}/api/workspace/plans?limit=20
+X-LPS-Workspace: 1
+
+### First 20 Unfiled plans
+GET {{baseUrl}}/api/workspace/plans?limit=20&unfiled=true
+X-LPS-Workspace: 1
+
+### Search the full Unfiled group before paging
+GET {{baseUrl}}/api/workspace/plans?limit=20&unfiled=true&search=Local
+X-LPS-Workspace: 1
+
+### Sidebar: first 20 Unfiled summaries and total plan count
+# Add repeated collectionIds=<guid> query parameters for each visible collection.
+GET {{baseUrl}}/api/workspace/plans/preview
+X-LPS-Workspace: 1
+
+### Read a full plan only when opening or editing it
+GET {{baseUrl}}/api/workspace/plans/{{planId}}
 X-LPS-Workspace: 1
 
 ### Test one literal draft request (30-second timeout, 1 MiB response preview, no redirects or load run)
