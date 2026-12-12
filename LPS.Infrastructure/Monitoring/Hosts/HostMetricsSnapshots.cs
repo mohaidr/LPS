@@ -12,6 +12,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
 
     public sealed class HostCumulativeMetricsSnapshot
     {
+        public long SnapshotSequence { get; internal set; }
         public HostKey HostKey { get; init; }
         public DateTime Timestamp { get; init; } = DateTime.UtcNow;
         public string ExecutionStatus { get; set; } = "Ongoing";
@@ -24,6 +25,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
 
     public sealed class HostWindowedMetricsSnapshot
     {
+        public long SnapshotSequence { get; internal set; }
         public HostKey HostKey { get; init; }
         public DateTime WindowStart { get; init; }
         public DateTime WindowEnd { get; init; }

@@ -9,7 +9,16 @@ using System.Threading.Tasks;
 
 namespace LPS.Infrastructure.Entity
 {
-    public class EntityRepositoryService : IEntityRepositoryService
+    /// <summary>
+    /// Keeps references to runtime domain entities in memory, grouped by type and keyed
+    /// by ID. Lookups return the registered objects, rather than loading new copies.
+    /// </summary>
+    /// <remarks>
+    /// Formerly <c>EntityRepositoryService</c>. Renamed because it registers and finds
+    /// existing run objects; it does not save or restore aggregates. Execution, API reads,
+    /// monitoring, and distributed lookups use this registry.
+    /// </remarks>
+    public class RuntimeEntityRegistryService : IRuntimeEntityRegistryService
     {
         private readonly Dictionary<Type, object> _store = new();
 

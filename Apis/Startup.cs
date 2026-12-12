@@ -46,6 +46,7 @@ namespace LPS.Apis
 
             // MVC Controllers
             services.AddControllersWithViews();
+            services.AddSingleton<IMetricsHistoryService, MetricsHistoryService>();
             services.AddControllers()
                     .AddJsonOptions(options =>
                     {

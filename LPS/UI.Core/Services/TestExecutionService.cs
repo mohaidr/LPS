@@ -49,7 +49,7 @@ namespace LPS.UI.Core.Services
         private readonly ICommandStatusMonitor<HttpIteration> _httpIterationExecutionCommandStatusMonitor;
         private readonly IDashboardService _dashboardService;
         private readonly CancellationTokenSource _cts;
-        private readonly IEntityRepositoryService _entityRepositoryService;
+        private readonly IRuntimeEntityRegistryService _runtimeEntityRegistryService;
         private readonly ICustomGrpcClientFactory _customGrpcClientFactory;
         private readonly IIterationStatusMonitor _iterationStatusMonitor;
         public readonly ICommandRepository<HttpIteration, IAsyncCommand<HttpIteration>> _httpIterationExecutionCommandRepository;
@@ -65,7 +65,7 @@ namespace LPS.UI.Core.Services
         private readonly ICumulativeMetricsCoordinator _cumulativeMetricsCoordinator;
         private readonly IPlanExecutionContext _planContext;
         private Plan? _preparedPlan;
-        public bool HasFailedIterations => _entityRepositoryService.Query<Plan>()
+        public bool HasFailedIterations => _runtimeEntityRegistryService.Query<Plan>()
             .SelectMany(plan => plan.GetReadOnlyRounds()).SelectMany(round => round.GetReadOnlyIterations())
             .Any(iteration => _historicalCumulativeMetricStore.TryGet(iteration.Id, out var snapshots)
                 && snapshots.Any(snapshot => snapshot.IsFinal && snapshot.ExecutionStatus == nameof(EntityExecutionStatus.Failed)));
@@ -84,7 +84,7 @@ namespace LPS.UI.Core.Services
             IWatchdog watchdog,
             IDashboardService dashboardService,
             ICommandStatusMonitor<HttpIteration> httpIterationExecutionCommandStatusMonitor,
-            IEntityRepositoryService entityRepositoryService,
+            IRuntimeEntityRegistryService runtimeEntityRegistryService,
             ICustomGrpcClientFactory customGrpcClientFactory,
             IIterationStatusMonitor iterationStatusMonitor,
             IExpressionEvaluator skipIfEvaluator,
@@ -116,7 +116,7 @@ namespace LPS.UI.Core.Services
             _httpIterationExecutionCommandStatusMonitor = httpIterationExecutionCommandStatusMonitor;
             _dashboardService = dashboardService;
             _cts = cts;
-            _entityRepositoryService = entityRepositoryService;
+            _runtimeEntityRegistryService = runtimeEntityRegistryService;
             _customGrpcClientFactory = customGrpcClientFactory;
             _iterationStatusMonitor = iterationStatusMonitor;
             _skipIfEvaluator = skipIfEvaluator;
@@ -163,7 +163,7 @@ namespace LPS.UI.Core.Services
 
         public async Task PersistMetricsAsync(CancellationToken token)
         {
-            foreach (var plan in _entityRepositoryService.Query<Plan>())
+            foreach (var plan in _runtimeEntityRegistryService.Query<Plan>())
                 await PersistAllSnapshotsAsync(plan, token);
         }
 
@@ -406,7 +406,7 @@ namespace LPS.UI.Core.Services
                 _nodeRegistry.GetLocalNode().Metadata,
                 _entityDiscoveryService,
                 _nodeRegistry,
-                _entityRepositoryService,
+                _runtimeEntityRegistryService,
                 _customGrpcClientFactory);
            await entityRegisterer.RegisterEntitiesAsync(plan);
         }

@@ -17,11 +17,11 @@ namespace Apis.Controllers
     [Route("api")]
     [Produces("application/json")]
     public class IterationStatusesController(
-        IEntityRepositoryService repo,
+        IRuntimeEntityRegistryService runtimeEntityRegistryService,
         IIterationStatusMonitor statusMonitor,
         CancellationTokenSource cts) : ControllerBase
     {
-        private readonly IEntityRepositoryService _repo = repo;
+        private readonly IRuntimeEntityRegistryService _runtimeEntityRegistryService = runtimeEntityRegistryService;
         private readonly IIterationStatusMonitor _statusMonitor = statusMonitor;
         private readonly CancellationToken _token = cts.Token;
 
@@ -36,7 +36,7 @@ namespace Apis.Controllers
         [HttpGet("iterations/{iterationId:guid}/status")]
         public async Task<IActionResult> GetIterationStatus([FromRoute] Guid iterationId)
         {
-            var iter = _repo.Get<HttpIteration>(iterationId);
+            var iter = _runtimeEntityRegistryService.Get<HttpIteration>(iterationId);
             if (iter is null) return NotFound();
 
             var status = await _statusMonitor.GetTerminalStatusAsync(iter, _token);
@@ -52,7 +52,7 @@ namespace Apis.Controllers
         [HttpGet("rounds/{roundId:guid}/statuses")]
         public async Task<IActionResult> GetStatusesByRound([FromRoute] Guid roundId)
         {
-            var round = _repo.Get<Round>(roundId);
+            var round = _runtimeEntityRegistryService.Get<Round>(roundId);
             if (round is null) return NotFound();
 
             var iters = round.GetReadOnlyIterations().OfType<HttpIteration>().ToList();

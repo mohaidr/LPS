@@ -169,7 +169,7 @@ namespace LPS
             {
                 services.AddSingleton<ICustomGrpcClientFactory, CustomGrpcClientFactory>();
                 services.AddSingleton<IWarmUpService, WarmUpService>();
-                services.AddSingleton<IEntityRepositoryService, EntityRepositoryService>();
+                services.AddSingleton<IRuntimeEntityRegistryService, RuntimeEntityRegistryService>();
                 services.AddSingleton<IEntityDiscoveryService, EntityDiscoveryService>();
                 services.AddSingleton<IRuleService, RuleService>();
                 services.AddSingleton<IMetricAggregatorFactory, MetricAggregatorFactory>();
@@ -177,6 +177,7 @@ namespace LPS
                 services.AddSingleton<ILiveMetricDataStore, LiveMetricDataStore>();
                 services.AddSingleton<IHistoricalWindowedMetricDataStore, HistoricalWindowedMetricDataStore>();
                 services.AddSingleton<IHistoricalCumulativeMetricDataStore, HistoricalCumulativeMetricDataStore>();
+                services.AddSingleton<IHistoricalHostMetricDataStore, HistoricalHostMetricDataStore>();
                 services.AddSingleton(hostContext.Configuration
                     .GetSection("LPSAppSettings:LiveMetrics")
                     .Get<LiveMetricsPublishingOptions>() ?? new LiveMetricsPublishingOptions());

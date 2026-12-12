@@ -1,0 +1,21 @@
+@baseUrl = http://127.0.0.1:59444
+@iterationId = 00000000-0000-0000-0000-000000000001
+
+### Iteration window history: replace iterationId with one from GET /api/metrics.
+GET {{baseUrl}}/api/metrics/history?iterationId={{iterationId}}&kind=Windowed
+
+### Iteration cumulative history.
+GET {{baseUrl}}/api/metrics/history?iterationId={{iterationId}}&kind=Cumulative
+
+### Host history: use the target origin, not a request path.
+GET {{baseUrl}}/api/metrics/history?host=https%3A%2F%2Fexample.com%3A443&kind=Windowed
+
+### Next page: use HistoryId, FromSequence, ThroughSequence and NextSequence
+### from the previous response as historyId/fromSequence/throughSequence/afterSequence.
+GET {{baseUrl}}/api/metrics/history?iterationId={{iterationId}}&kind=Windowed&fromSequence=1&throughSequence=200&afterSequence=100&limit=100
+
+### Invalid target selection: returns 400.
+GET {{baseUrl}}/api/metrics/history
+
+### Invalid limit: returns 400.
+GET {{baseUrl}}/api/metrics/history?iterationId={{iterationId}}&limit=101

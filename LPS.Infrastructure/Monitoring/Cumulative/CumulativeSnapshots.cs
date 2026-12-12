@@ -12,6 +12,7 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
     /// </summary>
     public sealed class CumulativeIterationSnapshot
     {
+        public long SnapshotSequence { get; internal set; }
         public Guid IterationId { get; init; }
         public string PlanName { get; init; } = string.Empty;
         public DateTime TestStartTime { get; init; }

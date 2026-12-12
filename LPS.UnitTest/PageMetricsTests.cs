@@ -1,6 +1,8 @@
 using System.Net;
 using System.Reflection;
 using System.Text.Json;
+using Apis.Models;
+using Apis.Services;
 using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
 using LPS.Domain.Domain.Common.Enums;
@@ -239,7 +241,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
             placeholderResolverService: Mock.Of<IPlaceholderResolverService>(), variableManager: null!,
             lpsMonitoringEnroller: null!, httpClientManager: null!, skippedRequestReporter: null!, config: null!,
             watchdog: null!, dashboardService: null!, httpIterationExecutionCommandStatusMonitor: null!,
-            entityRepositoryService: null!, customGrpcClientFactory: null!, iterationStatusMonitor: null!,
+            runtimeEntityRegistryService: null!, customGrpcClientFactory: null!, iterationStatusMonitor: null!,
             skipIfEvaluator: null!, variableFactory: null!, metricStore: fixture.Live,
             windowedMetricStore: windowStore, cumulativeMetricStore: cumulativeStore, nodeMetaData: fixture.Master,
             windowedMetricsCoordinator: windows.Object, cumulativeMetricsCoordinator: cumulative.Object,
@@ -333,9 +335,9 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
             It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Exactly(6));
         Assert.All(pages, page => Assert.True(fixture.Live.TryGetLatest(page.PageId, out _)));
 
-        var repository = new Mock<IEntityRepositoryService>();
-        repository.Setup(service => service.Query<HttpIteration>(null)).Returns(new[] { fixture.Iteration });
-        var ui = new MetricsUiService(fixture.Live, fixture.Status.Object, repository.Object, fixture.Operation, fixture.Logger, fixture.Factory);
+        var runtimeEntityRegistryService = new Mock<IRuntimeEntityRegistryService>();
+        runtimeEntityRegistryService.Setup(service => service.Query<HttpIteration>(null)).Returns(new[] { fixture.Iteration });
+        var ui = new MetricsUiService(fixture.Live, fixture.Status.Object, runtimeEntityRegistryService.Object, fixture.Operation, fixture.Logger, fixture.Factory);
         var dto = Assert.Single(await ui.LatestForIterationAsync(fixture.Iteration.Id));
         Assert.Equal(3, dto.ConnectionMetrics!.RequestsCount);
         Assert.Equal(new[] { 2, 1 }, dto.Pages!.Select(page => page.ConnectionMetrics!.RequestsCount));
@@ -360,7 +362,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         var queue = new HostCumulativeMetricsQueue();
         using var hosts = new HostMetricsAggregatorFactory(new HostWindowedMetricsQueue(),
             Mock.Of<IWindowedMetricsCoordinator>(), queue, coordinator.Object, fixture.Factory,
-            Mock.Of<IEntityRepositoryService>(), fixture.Status.Object, fixture.Live);
+            Mock.Of<IRuntimeEntityRegistryService>(), fixture.Status.Object, fixture.Live);
         var host = HostKey.From(new Uri("https://example.com"));
         hosts.GetOrCreate(host, fixture.Iteration.HttpRequests[0].Id);
         var aggregator = hosts.GetOrCreate(host, fixture.Iteration.HttpRequests[1].Id);
@@ -657,6 +659,50 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         Assert.Equal(1, fixture.Factory.GetSequence(fixture.Iteration.Id).GetCumulativeData().CompletedCount);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             fixture.Service.UpdateSequenceMetricsAsync(workerRequest, true, 0, false, CancellationToken.None).AsTask());
+
+        var secondWorkerRequest = Guid.NewGuid();
+        var secondWorker = Mock.Of<INodeMetadata>(node => node.NodeType == NodeType.Worker && node.NodeName == "second-worker");
+        fixture.Discovery.AddEntityDiscoveryRecord(fqdn, Guid.NewGuid(), Guid.NewGuid(), secondWorkerRequest,
+            Mock.Of<INode>(node => node.Metadata == secondWorker));
+        await fixture.RecordAsync(secondWorkerRequest, HttpStatusCode.ServiceUnavailable, 24);
+        await fixture.ReconcileAsync();
+
+        var cumulativeHistory = new HistoricalCumulativeMetricDataStore(fixture.Logger, fixture.Operation);
+        var hostHistory = new HistoricalHostMetricDataStore();
+        var callbacks = new List<Func<Task>>();
+        var coordinator = new Mock<ICumulativeMetricsCoordinator>();
+        coordinator.SetupAdd(value => value.OnPushInterval += It.IsAny<Func<Task>>())
+            .Callback<Func<Task>>(callbacks.Add);
+        using var iterationCollector = new CumulativeIterationMetricsCollector(fixture.Iteration, "Main",
+            new CumulativeMetricsQueue(), cumulativeHistory, coordinator.Object, fixture.Status.Object, Mock.Of<IPlanExecutionContext>())
+        {
+            ThroughputAggregator = fixture.Parent.OfType<ThroughputMetricAggregator>().Single(),
+            DurationAggregator = fixture.Parent.OfType<DurationMetricAggregator>().Single(),
+            ResponseCodeAggregator = fixture.Parent.OfType<ResponseCodeMetricAggregator>().Single(),
+            DataTransmissionAggregator = fixture.Parent.OfType<DataTransmissionMetricAggregator>().Single(),
+            Pages = fixture.Factory.GetPages(fixture.Iteration.Id),
+            AttributionGate = fixture.Factory.GetAttributionGate(fixture.Iteration.Id)
+        };
+        var host = HostKey.From(new Uri("https://example.com"));
+        using var hostCollector = new HostCumulativeMetricsCollector(fixture.HostFactory.GetOrCreate(host),
+            new HostCumulativeMetricsQueue(), coordinator.Object, history: hostHistory);
+        foreach (var callback in callbacks) await callback();
+        var jsonOptions = new Microsoft.AspNetCore.Mvc.JsonOptions();
+        jsonOptions.JsonSerializerOptions.PropertyNamingPolicy = null;
+        var replay = new MetricsHistoryService(cumulativeHistory,
+            new HistoricalWindowedMetricDataStore(fixture.Logger, fixture.Operation), hostHistory,
+            Microsoft.Extensions.Options.Options.Create(jsonOptions));
+        var iterationReplay = Assert.Single((await replay.GetAsync(new()
+        {
+            IterationId = fixture.Iteration.Id, Kind = MetricsHistoryKind.Cumulative
+        }, default)).Items);
+        var hostReplay = Assert.Single((await replay.GetAsync(new()
+        {
+            Host = host.ToString(), Kind = MetricsHistoryKind.Cumulative
+        }, default)).Items);
+        Assert.Equal(2, iterationReplay.GetProperty("Throughput").GetProperty("RequestsCount").GetInt64());
+        Assert.Equal(2, iterationReplay.GetProperty("Pages")[1].GetProperty("Throughput").GetProperty("RequestsCount").GetInt64());
+        Assert.Equal(2, hostReplay.GetProperty("Throughput").GetProperty("RequestsCount").GetInt64());
     }
 
     [Fact]
@@ -862,7 +908,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
             Factory.GetOrCreate(Iteration, "Main");
             HostFactory = new HostMetricsAggregatorFactory(new HostWindowedMetricsQueue(),
                 Mock.Of<IWindowedMetricsCoordinator>(), new HostCumulativeMetricsQueue(),
-                Mock.Of<ICumulativeMetricsCoordinator>(), Factory, Mock.Of<IEntityRepositoryService>(),
+                Mock.Of<ICumulativeMetricsCoordinator>(), Factory, Mock.Of<IRuntimeEntityRegistryService>(),
                 Status.Object, Live, rulesService: rules.Object);
             Discovery = new EntityDiscoveryService(Master, Logger, Operation);
             foreach (var request in requests)

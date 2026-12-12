@@ -31,6 +31,7 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
         private readonly SemaphoreSlim _semaphore = new(1, 1);
 
         private int _pushInProgress;
+        private long _snapshotSequence;
         private bool _disposed;
         private bool _finalSnapshotSent;
 
@@ -97,7 +98,7 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
                     case EntityExecutionStatus.Ongoing:
                     case EntityExecutionStatus.OngingScehduled:
                         // Active - push regular snapshot
-                        PushSnapshot(isFinal: false, status.ToString());
+                        await PushSnapshotAsync(isFinal: false, status.ToString());
                         break;
 
                     case EntityExecutionStatus.Success:
@@ -115,7 +116,7 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
                                 await ThroughputAggregator.ReconcileAsync(CancellationToken.None);
                         }
                         catch { /* still emit the final snapshot below */ }
-                        PushSnapshot(isFinal: true, status.ToString());
+                        await PushSnapshotAsync(isFinal: true, status.ToString());
                         Dispose(); // Unsubscribe from coordinator
                         break;
                 }
@@ -131,9 +132,9 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
             }
         }
 
-        private void PushSnapshot(bool isFinal, string executionStatus)
+        private async Task PushSnapshotAsync(bool isFinal, string executionStatus)
         {
-            _semaphore.Wait();
+            await _semaphore.WaitAsync();
             try
             {
                 // Collect cumulative data directly from aggregators (like WindowedIterationMetricsCollector)
@@ -168,9 +169,9 @@ namespace LPS.Infrastructure.Monitoring.Cumulative
                 // Push if final or has any cumulative data
                 if (isFinal || snapshot.HasData)
                 {
+                    snapshot.SnapshotSequence = ++_snapshotSequence;
+                    await _historicalDataStore.PushAsync(_httpIteration.Id, snapshot);
                     _queue.TryEnqueue(snapshot);
-                    // Also store for persistence
-                    _ = _historicalDataStore.PushAsync(_httpIteration.Id, snapshot);
                 }
             }
             finally

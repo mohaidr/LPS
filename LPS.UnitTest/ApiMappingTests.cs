@@ -65,10 +65,10 @@ public class ApiMappingTests
 
     private static OkObjectResult GetIterations(HttpIteration iteration)
     {
-        var repository = new Mock<IEntityRepositoryService>();
-        repository.Setup(service => service.Query<HttpIteration>(It.IsAny<Func<HttpIteration, bool>?>()))
+        var runtimeEntityRegistryService = new Mock<IRuntimeEntityRegistryService>();
+        runtimeEntityRegistryService.Setup(service => service.Query<HttpIteration>(It.IsAny<Func<HttpIteration, bool>?>()))
             .Returns([iteration]);
-        var controller = new IterationsController(repository.Object, CreateConfiguration().CreateMapper());
+        var controller = new IterationsController(runtimeEntityRegistryService.Object, CreateConfiguration().CreateMapper());
 
         return Assert.IsType<OkObjectResult>(controller.GetAll());
     }

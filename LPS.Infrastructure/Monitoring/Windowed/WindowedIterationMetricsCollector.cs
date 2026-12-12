@@ -33,6 +33,7 @@ namespace LPS.Infrastructure.Monitoring.Windowed
         private readonly SemaphoreSlim _semaphore = new(1, 1);
 
         private int _windowSequence;
+        private long _snapshotSequence;
         private int _pushInProgress;
         private DateTime _windowStart = DateTime.UtcNow;
         private bool _disposed;
@@ -98,7 +99,7 @@ namespace LPS.Infrastructure.Monitoring.Windowed
                     case EntityExecutionStatus.Ongoing:
                     case EntityExecutionStatus.OngingScehduled:
                         // Active - push regular snapshot
-                        PushSnapshot(isFinal: false, status.ToString());
+                        await PushSnapshotAsync(isFinal: false, status.ToString());
                         break;
 
                     case EntityExecutionStatus.Success:
@@ -108,7 +109,7 @@ namespace LPS.Infrastructure.Monitoring.Windowed
                     case EntityExecutionStatus.Skipped:
                         // Terminal - push final and cleanup
                         _finalSnapshotSent = true;
-                        PushSnapshot(isFinal: true, status.ToString());
+                        await PushSnapshotAsync(isFinal: true, status.ToString());
                         Dispose(); // Unsubscribe from coordinator
                         break;
                 }
@@ -124,9 +125,9 @@ namespace LPS.Infrastructure.Monitoring.Windowed
             }
         }
 
-        private void PushSnapshot(bool isFinal, string executionStatus)
+        private async Task PushSnapshotAsync(bool isFinal, string executionStatus)
         {
-            _semaphore.Wait();
+            await _semaphore.WaitAsync();
             try
             {
                 var windowEnd = DateTime.UtcNow;
@@ -185,9 +186,9 @@ namespace LPS.Infrastructure.Monitoring.Windowed
                 // For final snapshot, always push regardless of data; for regular, only push if there's data
                 if (isFinal || snapshot.HasData)
                 {
+                    snapshot.SnapshotSequence = ++_snapshotSequence;
+                    await _historicalDataStore.PushAsync(_httpIteration.Id, snapshot);
                     _queue.TryEnqueue(snapshot);
-                    // Also store for persistence
-                    _ = _historicalDataStore.PushAsync(_httpIteration.Id, snapshot);
                 }
 
                 if (!isFinal)

@@ -16,6 +16,7 @@ public sealed class HostMetricsAggregatorTests
     [Fact]
     public async Task WindowedCollector_PreservesWatchdogCoolingWithActiveTraffic()
     {
+        var history = new HistoricalHostMetricDataStore();
         Func<Task>? close = null;
         var coordinator = new Mock<IWindowedMetricsCoordinator>();
         coordinator.SetupAdd(value => value.OnWindowClosed += It.IsAny<Func<Task>>())
@@ -23,7 +24,11 @@ public sealed class HostMetricsAggregatorTests
         HostWindowedMetricsSnapshot? published = null;
         var queue = new Mock<IHostWindowedMetricsQueue>();
         queue.Setup(value => value.TryEnqueue(It.IsAny<HostWindowedMetricsSnapshot>()))
-            .Callback<HostWindowedMetricsSnapshot>(snapshot => published = snapshot).Returns(true);
+            .Callback<HostWindowedMetricsSnapshot>(snapshot =>
+            {
+                Assert.Same(snapshot, history.GetWindowed(snapshot.HostKey).Last());
+                published = snapshot;
+            }).Returns(true);
         var periods = new[]
         {
             new CoolingPeriod("Watchdog", DateTime.UtcNow.AddSeconds(-1), DateTime.UtcNow)
@@ -31,18 +36,20 @@ public sealed class HostMetricsAggregatorTests
         var cooling = new Mock<ICoolingTracker>();
         cooling.Setup(value => value.GetPeriods("example.com", It.IsAny<DateTime>(), It.IsAny<DateTime>())).Returns(periods);
         using var aggregator = new HostMetricsAggregator(new HostKey("https", "example.com", 443));
-        using var collector = new HostWindowedMetricsCollector(aggregator, queue.Object, coordinator.Object, coolingTracker: cooling.Object);
+        using var collector = new HostWindowedMetricsCollector(aggregator, queue.Object, coordinator.Object, coolingTracker: cooling.Object, history: history);
         await aggregator.IncreaseConnectionsCountAsync(CancellationToken.None);
 
         await close!();
 
         Assert.Same(periods, published!.CoolingPeriods);
         Assert.Equal(1, published.Throughput.RequestsCount);
+        Assert.Equal(1, Assert.Single(history.GetWindowed(published.HostKey)).SnapshotSequence);
     }
 
     [Fact]
     public async Task Collector_RetainsLatestPublishedHostSnapshotIncludingFinalStatus()
     {
+        var history = new HistoricalHostMetricDataStore(capacity: 2);
         Func<Task>? push = null;
         var coordinator = new Mock<ICumulativeMetricsCoordinator>();
         coordinator.SetupAdd(value => value.OnPushInterval += It.IsAny<Func<Task>>())
@@ -50,13 +57,17 @@ public sealed class HostMetricsAggregatorTests
         HostCumulativeMetricsSnapshot? published = null;
         var queue = new Mock<IHostCumulativeMetricsQueue>();
         queue.Setup(value => value.TryEnqueue(It.IsAny<HostCumulativeMetricsSnapshot>()))
-            .Callback<HostCumulativeMetricsSnapshot>(snapshot => published = snapshot).Returns(true);
+            .Callback<HostCumulativeMetricsSnapshot>(snapshot =>
+            {
+                Assert.Same(snapshot, history.GetCumulative(snapshot.HostKey).Last());
+                published = snapshot;
+            }).Returns(true);
         var hostKey = new HostKey("https", "example.com", 443);
         var status = EntityExecutionStatus.NotStarted;
         var tracker = new HostExecutionStatusTracker(null);
         tracker.Track(hostKey, Guid.NewGuid(), () => status);
         using var aggregator = new HostMetricsAggregator(hostKey);
-        using var collector = new HostCumulativeMetricsCollector(aggregator, queue.Object, coordinator.Object, tracker);
+        using var collector = new HostCumulativeMetricsCollector(aggregator, queue.Object, coordinator.Object, tracker, history: history);
         Assert.Null(collector.LatestSnapshot);
 
         await push!();
@@ -88,6 +99,9 @@ public sealed class HostMetricsAggregatorTests
         Assert.Equal(2, collector.LatestSnapshot.Throughput.RequestsCount);
         Assert.Equal(150, collector.LatestSnapshot.Duration.TotalTime!.Average);
         Assert.Equal(1, first.Throughput.RequestsCount);
+        Assert.Equal(new long[] { 2, 3 }, history.GetCumulative(hostKey).Select(snapshot => snapshot.SnapshotSequence));
+        Assert.Same(first, history.GetCumulative(hostKey)[0]);
+        Assert.Same(published, history.GetCumulative(hostKey)[1]);
     }
 
     [Fact]

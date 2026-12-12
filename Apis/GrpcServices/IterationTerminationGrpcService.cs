@@ -12,13 +12,13 @@ namespace Apis.GrpcServices
     public class IterationTerminationGrpcService : IterationTerminationService.IterationTerminationServiceBase
     {
         private readonly ITerminationCheckerService _terminationCheckerService;
-        IEntityRepositoryService _entityRepoService;
+        IRuntimeEntityRegistryService _runtimeEntityRegistryService;
         IEntityDiscoveryService _entityDiscoveryService;
         INodeMetadata _nodeMetadata;
-        public IterationTerminationGrpcService(ITerminationCheckerService terminationCheckerService, IEntityRepositoryService entityRepoService, IEntityDiscoveryService entityDiscoveryService, INodeMetadata nodeMetadata)
+        public IterationTerminationGrpcService(ITerminationCheckerService terminationCheckerService, IRuntimeEntityRegistryService runtimeEntityRegistryService, IEntityDiscoveryService entityDiscoveryService, INodeMetadata nodeMetadata)
         {
             _terminationCheckerService = terminationCheckerService;
-            _entityRepoService = entityRepoService;
+            _runtimeEntityRegistryService = runtimeEntityRegistryService;
             _entityDiscoveryService = entityDiscoveryService;
             _nodeMetadata = nodeMetadata;
         }
@@ -32,7 +32,7 @@ namespace Apis.GrpcServices
                 throw new RpcException(new Status(StatusCode.NotFound, $"No iteration found for FQDN: {request.FullyQualifiedName}"));
             }
 
-            var iteration = _entityRepoService.Get<HttpIteration>(iterationId.Value);
+            var iteration = _runtimeEntityRegistryService.Get<HttpIteration>(iterationId.Value);
             bool result = await _terminationCheckerService.IsTerminationRequiredAsync(iteration, context.CancellationToken);
             return new IsTerminatedResponse { IsTerminated = result };
         }

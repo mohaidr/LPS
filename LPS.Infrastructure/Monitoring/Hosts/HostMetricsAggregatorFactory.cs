@@ -30,11 +30,12 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         private readonly IHostCumulativeMetricsQueue? _cumulativeQueue;
         private readonly ICumulativeMetricsCoordinator? _cumulativeCoordinator;
         private readonly IMetricAggregatorFactory? _metricAggregatorFactory;
-        private readonly IEntityRepositoryService? _entityRepositoryService;
+        private readonly IRuntimeEntityRegistryService? _runtimeEntityRegistryService;
         private readonly ILiveMetricDataStore? _liveMetricDataStore;
         private readonly HostExecutionStatusTracker? _executionStatus;
         private readonly ICoolingTracker? _coolingTracker;
         private readonly IRuleService? _rulesService;
+        private readonly IHistoricalHostMetricDataStore? _history;
         private bool _disposed;
 
         public HostMetricsAggregatorFactory()
@@ -47,21 +48,23 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             IHostCumulativeMetricsQueue cumulativeQueue,
             ICumulativeMetricsCoordinator cumulativeCoordinator,
             IMetricAggregatorFactory metricAggregatorFactory,
-            IEntityRepositoryService entityRepositoryService,
+            IRuntimeEntityRegistryService runtimeEntityRegistryService,
             IIterationStatusMonitor iterationStatusMonitor,
             ILiveMetricDataStore liveMetricDataStore,
             ICoolingTracker? coolingTracker = null,
-            IRuleService? rulesService = null)
+            IRuleService? rulesService = null,
+            IHistoricalHostMetricDataStore? history = null)
         {
             _windowedQueue = windowedQueue;
             _windowedCoordinator = windowedCoordinator;
             _cumulativeQueue = cumulativeQueue;
             _cumulativeCoordinator = cumulativeCoordinator;
             _metricAggregatorFactory = metricAggregatorFactory;
-            _entityRepositoryService = entityRepositoryService;
+            _runtimeEntityRegistryService = runtimeEntityRegistryService;
             _liveMetricDataStore = liveMetricDataStore;
             _coolingTracker = coolingTracker;
             _rulesService = rulesService;
+            _history = history;
             _executionStatus = new HostExecutionStatusTracker(iterationStatusMonitor);
         }
 
@@ -112,10 +115,10 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         // (non-placeholder), so host status reflects the full iteration set from the start.
         public void Prefill()
         {
-            if (_entityRepositoryService == null)
+            if (_runtimeEntityRegistryService == null)
                 return;
 
-            foreach (var iteration in _entityRepositoryService.Query<HttpIteration>())
+            foreach (var iteration in _runtimeEntityRegistryService.Query<HttpIteration>())
             {
                 foreach (var request in iteration.HttpRequests)
                 {
@@ -172,10 +175,10 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         {
             var aggregator = new HostMetricsAggregator(hostKey);
             var windowedCollector = _windowedQueue != null && _windowedCoordinator != null
-                ? new HostWindowedMetricsCollector(aggregator, _windowedQueue, _windowedCoordinator, _executionStatus, _liveMetricDataStore, _coolingTracker)
+                ? new HostWindowedMetricsCollector(aggregator, _windowedQueue, _windowedCoordinator, _executionStatus, _liveMetricDataStore, _coolingTracker, _history)
                 : null;
             var cumulativeCollector = _cumulativeQueue != null && _cumulativeCoordinator != null
-                ? new HostCumulativeMetricsCollector(aggregator, _cumulativeQueue, _cumulativeCoordinator, _executionStatus, _liveMetricDataStore, _metricAggregatorFactory)
+                ? new HostCumulativeMetricsCollector(aggregator, _cumulativeQueue, _cumulativeCoordinator, _executionStatus, _liveMetricDataStore, _metricAggregatorFactory, _history)
                 : null;
 
             return new Entry(aggregator, windowedCollector, cumulativeCollector);

@@ -11,22 +11,22 @@ namespace Apis.Controllers
     [ApiController]
     [Route("api/iterations")]
     [Produces("application/json")]
-    public class IterationsController(IEntityRepositoryService repo, IMapper mapper) : ControllerBase
+    public class IterationsController(IRuntimeEntityRegistryService runtimeEntityRegistryService, IMapper mapper) : ControllerBase
     {
-        private readonly IEntityRepositoryService _repo = repo;
+        private readonly IRuntimeEntityRegistryService _runtimeEntityRegistryService = runtimeEntityRegistryService;
         private readonly IMapper _mapper = mapper;
 
         // GET /api/iterations
         [HttpGet]
         public IActionResult GetAll()
             => Ok(_mapper.Map<IEnumerable<HttpIterationDto>>(
-                _repo.Query<HttpIteration>().OfType<HttpIteration>()));
+                _runtimeEntityRegistryService.Query<HttpIteration>().OfType<HttpIteration>()));
 
         // GET /api/iterations/{iterationId}
         [HttpGet("{iterationId:guid}")]
         public IActionResult GetById(Guid iterationId)
         {
-            var iter = _repo.Get<HttpIteration>(iterationId);
+            var iter = _runtimeEntityRegistryService.Get<HttpIteration>(iterationId);
             if (iter is null) return NotFound();
 
             if (iter is HttpIteration httpIter)
@@ -39,7 +39,7 @@ namespace Apis.Controllers
         [HttpGet("~/api/rounds/{roundId:guid}/iterations")]
         public IActionResult GetByRoundId(Guid roundId)
         {
-            var round = _repo.Get<Round>(roundId);
+            var round = _runtimeEntityRegistryService.Get<Round>(roundId);
             return round is null
                 ? NotFound()
                 : Ok(_mapper.Map<IEnumerable<HttpIterationDto>>(

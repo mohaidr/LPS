@@ -20,6 +20,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         private readonly HostExecutionStatusTracker? _executionStatus;
         private readonly ILiveMetricDataStore? _metricDataStore;
         private readonly IMetricAggregatorFactory? _metricAggregatorFactory;
+        private readonly IHistoricalHostMetricDataStore? _history;
+        private long _snapshotSequence;
         private int _pushInProgress;
         private bool _finalReconcileDone;
         private bool _disposed;
@@ -32,7 +34,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             ICumulativeMetricsCoordinator coordinator,
             HostExecutionStatusTracker? executionStatus = null,
             ILiveMetricDataStore? metricDataStore = null,
-            IMetricAggregatorFactory? metricAggregatorFactory = null)
+            IMetricAggregatorFactory? metricAggregatorFactory = null,
+            IHistoricalHostMetricDataStore? history = null)
         {
             _aggregator = aggregator;
             _queue = queue;
@@ -40,6 +43,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             _executionStatus = executionStatus;
             _metricDataStore = metricDataStore;
             _metricAggregatorFactory = metricAggregatorFactory;
+            _history = history;
             _coordinator.OnPushInterval += OnPushInterval;
         }
 
@@ -63,7 +67,9 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 var counts = HostThroughputRollup.Fold(_aggregator.HostKey, _executionStatus, _metricDataStore);
                 var snapshot = _aggregator.GetCumulativeSnapshot(counts);
                 ApplyStatus(snapshot, status);
+                snapshot.SnapshotSequence = ++_snapshotSequence;
                 LatestSnapshot = snapshot;
+                _history?.Push(snapshot);
                 _queue.TryEnqueue(snapshot);
             }
             finally
@@ -114,6 +120,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
         private readonly HostExecutionStatusTracker? _executionStatus;
         private readonly ILiveMetricDataStore? _metricDataStore;
         private readonly ICoolingTracker? _coolingTracker;
+        private readonly IHistoricalHostMetricDataStore? _history;
+        private long _snapshotSequence;
         private long _lastSuccessful;
         private long _lastFailed;
         private bool _disposed;
@@ -124,7 +132,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             IWindowedMetricsCoordinator coordinator,
             HostExecutionStatusTracker? executionStatus = null,
             ILiveMetricDataStore? metricDataStore = null,
-            ICoolingTracker? coolingTracker = null)
+            ICoolingTracker? coolingTracker = null,
+            IHistoricalHostMetricDataStore? history = null)
         {
             _aggregator = aggregator;
             _queue = queue;
@@ -132,6 +141,7 @@ namespace LPS.Infrastructure.Monitoring.Hosts
             _executionStatus = executionStatus;
             _metricDataStore = metricDataStore;
             _coolingTracker = coolingTracker;
+            _history = history;
             _coordinator.OnWindowClosed += OnWindowClosed;
         }
 
@@ -151,6 +161,8 @@ namespace LPS.Infrastructure.Monitoring.Hosts
                 snapshot.CoolingPeriods = _coolingTracker?.GetPeriods(_aggregator.HostKey.Host,
                     snapshot.WindowStart, snapshot.WindowEnd) ?? Array.Empty<CoolingPeriod>();
                 ApplyStatus(snapshot, _executionStatus?.GetStatus(_aggregator.HostKey));
+                snapshot.SnapshotSequence = ++_snapshotSequence;
+                _history?.Push(snapshot);
                 _queue.TryEnqueue(snapshot);
             }
 

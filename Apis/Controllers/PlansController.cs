@@ -11,21 +11,21 @@ namespace Apis.Controllers
     [ApiController]
     [Route("api/plans")]
     [Produces("application/json")]
-    public class PlansController(IEntityRepositoryService repo, IMapper mapper) : ControllerBase
+    public class PlansController(IRuntimeEntityRegistryService runtimeEntityRegistryService, IMapper mapper) : ControllerBase
     {
-        private readonly IEntityRepositoryService _repo = repo;
+        private readonly IRuntimeEntityRegistryService _runtimeEntityRegistryService = runtimeEntityRegistryService;
         private readonly IMapper _mapper = mapper;
 
         // GET /api/plans
         [HttpGet]
         public IActionResult GetAll()
-            => Ok(_mapper.Map<IEnumerable<PlanDto>>(_repo.Query<Plan>()));
+            => Ok(_mapper.Map<IEnumerable<PlanDto>>(_runtimeEntityRegistryService.Query<Plan>()));
 
         // GET /api/plans/{planId}
         [HttpGet("{planId:guid}")]
         public IActionResult GetById(Guid planId)
         {
-            var plan = _repo.Get<Plan>(planId);
+            var plan = _runtimeEntityRegistryService.Get<Plan>(planId);
             return plan is null ? NotFound() : Ok(_mapper.Map<PlanDto>(plan));
         }
     }

@@ -22,19 +22,19 @@ namespace LPS.UI.Core.Services
         private readonly IRuntimeOperationIdProvider _op;
         private readonly ILogger _logger;
         private readonly IMetricAggregatorFactory _factory;
-        IEntityRepositoryService _entityRepositoryService;
+        IRuntimeEntityRegistryService _runtimeEntityRegistryService;
 
         public MetricsUiService(
             ILiveMetricDataStore metricDataStore,
             IIterationStatusMonitor iterationStatusMonitor,
-            IEntityRepositoryService entityRepositoryService,
+            IRuntimeEntityRegistryService runtimeEntityRegistryService,
             IRuntimeOperationIdProvider runtimeOperationIdProvider,
             ILogger logger,
             IMetricAggregatorFactory metricAggregatorFactory)
         {
             _store = metricDataStore ?? throw new ArgumentNullException(nameof(metricDataStore));
             _status = iterationStatusMonitor ?? throw new ArgumentNullException(nameof(iterationStatusMonitor));
-            _entityRepositoryService = entityRepositoryService?? throw new ArgumentNullException(nameof(entityRepositoryService));
+            _runtimeEntityRegistryService = runtimeEntityRegistryService?? throw new ArgumentNullException(nameof(runtimeEntityRegistryService));
             _op = runtimeOperationIdProvider ?? throw new ArgumentNullException(nameof(runtimeOperationIdProvider));
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
             _factory = metricAggregatorFactory ?? throw new ArgumentNullException(nameof(metricAggregatorFactory));
@@ -54,7 +54,7 @@ namespace LPS.UI.Core.Services
             var results = new List<MetricDataDto>();
 
             // Iterate only the requested iteration if provided; otherwise, go over all
-            IEnumerable<HttpIteration> iterations = _entityRepositoryService.Query<HttpIteration>();
+            IEnumerable<HttpIteration> iterations = _runtimeEntityRegistryService.Query<HttpIteration>();
             if (q.IterationId is Guid idFilter)
                 iterations = iterations.Where(i => i.Id == idFilter);
 

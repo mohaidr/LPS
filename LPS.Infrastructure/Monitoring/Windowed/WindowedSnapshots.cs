@@ -14,6 +14,7 @@ namespace LPS.Infrastructure.Monitoring.Windowed
     /// </summary>
     public class WindowedIterationSnapshot
     {
+        public long SnapshotSequence { get; internal set; }
         public Guid IterationId { get; init; }
         public string PlanName { get; init; } = string.Empty;
         public DateTime TestStartTime { get; init; }

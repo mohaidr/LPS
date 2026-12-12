@@ -7,7 +7,16 @@ using System.Threading.Tasks;
 
 namespace LPS.Infrastructure.Entity
 {
-    public interface IEntityRepositoryService
+    /// <summary>
+    /// Registers domain entities used at runtime and supports lookup by type and ID,
+    /// querying, and removal.
+    /// </summary>
+    /// <remarks>
+    /// Formerly <c>IEntityRepositoryService</c>. Renamed to clarify that callers use it
+    /// to find existing run objects for execution, API reads, monitoring, and distributed
+    /// lookups, not to load or save aggregates.
+    /// </remarks>
+    public interface IRuntimeEntityRegistryService
     {
         public void Add<T>(T entity) where T : IDomainEntity;
         public T? Get<T>(Guid id) where T : IDomainEntity;
