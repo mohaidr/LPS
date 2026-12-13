@@ -66,9 +66,9 @@ namespace LPS.UnitTest
             using var fixture = new PreviewFixture(
                 CreateJsonResponse("{\"value\":\"first\"}"), CreateJsonResponse("{\"value\":\"second\"}"));
             var request = fixture.CreateRequest(freshness, global);
-            await fixture.Client.SendPreviewAsync(request, 1024);
+            await fixture.Client.SendAsync(request, 1024);
             Assert.Equal("first", await fixture.CapturedValueAsync());
-            var current = await fixture.Client.SendPreviewAsync(request, 1024);
+            var current = await fixture.Client.SendAsync(request, 1024);
 
             Assert.Equal("{\"value\":\"second\"}", Encoding.UTF8.GetString(current.Body));
             Assert.Equal(freshness == false ? "first" : "second", await fixture.CapturedValueAsync());
@@ -76,6 +76,60 @@ namespace LPS.UnitTest
                 "${Saved.Headers.Content-Type}", fixture.Client.SessionId, CancellationToken.None));
             fixture.Metrics.VerifyNoOtherCalls();
             fixture.HostMetrics.VerifyNoOtherCalls();
+        }
+
+        [Fact]
+        public async Task PreviewAndCore_ShareResponseProcessingWithoutSharingDisplayLimitsOrRunMetrics()
+        {
+            var logger = Mock.Of<ILogger>();
+            var operation = Mock.Of<IRuntimeOperationIdProvider>();
+            using var memory = new MemoryCache(new MemoryCacheOptions());
+            var bodies = new MemoryCacheService<string>(memory);
+            var captures = new MemoryCacheService<IHttpResponseVariableHolder>(memory);
+            var sessions = new SessionManager(operation, logger);
+            var variables = new VariableManager(operation, logger);
+            var resolver = new PlaceholderResolverService(
+                new PlaceholderProcessor(Array.Empty<IPlaceholderMethod>(), sessions, variables, operation, logger),
+                operation, logger);
+            var config = HttpClientConfiguration.GetDefaultInstance();
+            var messages = new MessageService(new HttpHeadersService(config, resolver), logger, operation,
+                new MemoryCacheService<long>(memory), resolver);
+            var metrics = new Mock<IMetricsService>();
+            var hosts = new Mock<IHostMetricsService>();
+            long received = 0;
+            metrics.Setup(value => value.TryUpdateDataReceivedAsync(It.IsAny<Guid>(),
+                    It.IsAny<double>(), It.IsAny<CancellationToken>()))
+                .Callback<Guid, double, CancellationToken>((_, count, _) => received += (long)count)
+                .Returns(new ValueTask<bool>(true));
+            var responses = new ResponseProcessingService(bodies, logger, operation,
+                Mock.Of<IResponsePersistenceFactory>(), metrics.Object, new UrlSanitizationService(), hosts.Object);
+            var content = new string('x', 150_000);
+            using var transport = new HttpClient(new ResponseHandler(new[]
+            {
+                new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(content) },
+                new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(content) }
+            }));
+            IHttpPreviewClientService preview = new HttpPreviewClientService(config, logger, operation,
+                bodies, captures, sessions, messages, responses, variables, resolver, transport);
+            using var core = new HttpClientService(config, logger, operation, bodies, captures, sessions,
+                messages, metrics.Object, hosts.Object, responses, variables, resolver, transport);
+            var request = new HttpRequest(new HttpRequest.SetupCommand
+            {
+                Url = new URL("https://example.test"), HttpMethod = "GET"
+            }, logger, operation);
+
+            var displayed = await preview.SendAsync(request, 64);
+            Assert.Equal(64, displayed.Body.Length);
+            Assert.True(displayed.Truncated);
+            metrics.VerifyNoOtherCalls();
+            hosts.VerifyNoOtherCalls();
+
+            Assert.Equal(HttpStatusCode.OK, (await core.SendAsync(request)).StatusCode);
+            Assert.Equal(150_000, received);
+            metrics.Verify(value => value.TryUpdateResponseMetricsAsync(request.Id,
+                It.Is<HttpResponse.SetupCommand>(response => response.StatusCode == HttpStatusCode.OK),
+                It.IsAny<CancellationToken>()), Times.Once);
+            Assert.Null(await bodies.GetItemAsync($"{CachePrefixes.Content}{request.Id}-{core.SessionId}"));
         }
 
         [Theory]
@@ -86,7 +140,7 @@ namespace LPS.UnitTest
         {
             var json = "{\"value\":\"" + new string('x', length) + "\"}";
             using var fixture = new PreviewFixture(CreateJsonResponse(json));
-            var result = await fixture.Client.SendPreviewAsync(fixture.CreateRequest(null, false), 64);
+            var result = await fixture.Client.SendAsync(fixture.CreateRequest(null, false), 64);
             Assert.Equal(64, result.Body.Length);
             Assert.True(result.Truncated);
             Assert.Equal(new string('x', length), await fixture.CapturedValueAsync());
@@ -96,7 +150,7 @@ namespace LPS.UnitTest
                 Content = new StringContent(new string('x', length))
             });
             var request = uncaptured.CreateRequest(null, false, capture: false);
-            var preview = await uncaptured.Client.SendPreviewAsync(request, 64);
+            var preview = await uncaptured.Client.SendAsync(request, 64);
             Assert.Equal(Math.Min(length, 64), preview.Body.Length);
             Assert.Equal(truncated, preview.Truncated);
             Assert.Null(await uncaptured.Cache.GetItemAsync($"{CachePrefixes.Content}{request.Id}-{uncaptured.Client.SessionId}"));
@@ -114,7 +168,7 @@ namespace LPS.UnitTest
                 Content = new StreamContent(stream.Object)
             });
             var failure = await Assert.ThrowsAsync<IOException>(() =>
-                fixture.Client.SendPreviewAsync(fixture.CreateRequest(null, false), 64));
+                fixture.Client.SendAsync(fixture.CreateRequest(null, false), 64));
             Assert.Equal("response stream failed", failure.Message);
             fixture.Metrics.VerifyNoOtherCalls();
             fixture.HostMetrics.VerifyNoOtherCalls();
@@ -202,7 +256,7 @@ namespace LPS.UnitTest
             public Mock<IMetricsService> Metrics { get; } = new(MockBehavior.Strict);
             public Mock<IHostMetricsService> HostMetrics { get; } = new(MockBehavior.Strict);
             public MemoryCacheService<string> Cache { get; }
-            public HttpClientService Client { get; }
+            public IHttpPreviewClientService Client { get; }
             public IPlaceholderResolverService Resolver { get; }
 
             public PreviewFixture(params HttpResponseMessage[] responses)
@@ -219,9 +273,9 @@ namespace LPS.UnitTest
                 var processing = new ResponseProcessingService(Cache, _logger, _operation,
                     Mock.Of<IResponsePersistenceFactory>(), Metrics.Object, new UrlSanitizationService(), HostMetrics.Object);
                 _transport = new HttpClient(new ResponseHandler(responses));
-                Client = new HttpClientService(configuration, _logger, _operation, Cache,
+                Client = new HttpPreviewClientService(configuration, _logger, _operation, Cache,
                     new MemoryCacheService<IHttpResponseVariableHolder>(_memory), sessions, messages,
-                    Metrics.Object, HostMetrics.Object, processing, variables, Resolver, _transport);
+                    processing, variables, Resolver, _transport);
             }
 
             public HttpRequest CreateRequest(bool? freshness, bool global, bool capture = true)
@@ -243,7 +297,6 @@ namespace LPS.UnitTest
 
             public void Dispose()
             {
-                Client.Dispose();
                 _transport.Dispose();
                 _memory.Dispose();
             }

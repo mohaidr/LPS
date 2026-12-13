@@ -19,7 +19,6 @@ public sealed class ResponseBodyPreview : IDisposable
     public Version HttpVersion { get; internal set; } = new(1, 1);
     public IReadOnlyDictionary<string, string[]> Headers { get; internal set; }
         = new Dictionary<string, string[]>();
-    public HttpRequestPreview? Request { get; internal set; }
 
     internal int RemainingBytes => MaximumBytes - (int)_body.Length + 1;
 

@@ -113,7 +113,7 @@ public sealed class WorkspaceRequestService(
         services.AddSingleton<LPS.Domain.Domain.Common.Interfaces.IExpressionEvaluator, ExpressionEvaluator>();
         services.AddPlaceholderResolution();
         services.AddSingleton<IPlaceholderProcessor>(provider => new PreviewPlaceholderProcessor(
-            new PlaceholderProcessor(provider.GetServices<IPlaceholderMethod>(), sessions, variables, operation, logger), logger, token));
+            new PlaceholderProcessor(provider.GetServices<IPlaceholderMethod>(), sessions, variables, operation, logger), token));
         using var provider = services.BuildServiceProvider();
         var resolver = provider.GetRequiredService<IPlaceholderResolverService>();
         var factory = new VariableFactory(resolver, logger, operation);
@@ -140,8 +140,8 @@ public sealed class WorkspaceRequestService(
         var sanitization = new UrlSanitizationService();
         var responses = new ResponseProcessingService(bodies, logger, operation,
             new ResponsePersistenceFactory(operation, logger, bodies, sanitization), null, sanitization, null);
-        using var engine = new HttpClientService(config, logger, operation, bodies,
-            new MemoryCacheService<IHttpResponseVariableHolder>(memory), sessions, messages, null, null,
+        IHttpPreviewClientService engine = new HttpPreviewClientService(config, logger, operation, bodies,
+            new MemoryCacheService<IHttpResponseVariableHolder>(memory), sessions, messages,
             responses, variables, resolver, client);
         var mapper = new MapperConfiguration(configuration =>
             configuration.AddProfile(new DtoToCommandProfile(resolver, engine.SessionId)),
@@ -174,7 +174,7 @@ public sealed class WorkspaceRequestService(
                 HttpResponsePreview preview;
                 try
                 {
-                    preview = await engine.SendPreviewAsync(request, MaximumBodyBytes, token, certificateClient);
+                    preview = await engine.SendAsync(request, MaximumBodyBytes, token, certificateClient);
                 }
                 catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
                 {
@@ -323,56 +323,24 @@ public sealed class WorkspaceRequestService(
     };
 
     private sealed class PreviewPlaceholderProcessor(
-        PlaceholderProcessor inner, PreviewLogger logger, CancellationToken operationToken) : IPlaceholderProcessor
+        PlaceholderProcessor inner, CancellationToken operationToken) : IPlaceholderProcessor
     {
         public async Task<string> ProcessPlaceholderAsync(string placeholder, string sessionId, CancellationToken token)
         {
             token = token.CanBeCanceled ? token : operationToken;
             token.ThrowIfCancellationRequested();
-            if (placeholder.EndsWith(")", StringComparison.Ordinal))
-            {
-                var opening = placeholder.IndexOf('(');
-                if (opening < 1 || !inner.SupportsMethod(placeholder[..opening].Trim()))
-                    throw new ArgumentException("An unknown or invalid placeholder method was used.");
-            }
-            var errors = logger.ErrorCount;
-            string resolved;
-            try
-            {
-                resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
-            }
-            catch (Newtonsoft.Json.JsonReaderException exception)
-            {
-                throw new ArgumentException($"Cannot resolve '${{{placeholder}}}': the captured or configured value is empty or is not valid JSON. Check the source response's HTTP status and body.", exception);
-            }
-            catch (KeyNotFoundException exception)
-            {
-                throw new ArgumentException($"Cannot resolve '${{{placeholder}}}': the requested JSON field was not found. Check the field path against the captured response body.", exception);
-            }
-            catch (Newtonsoft.Json.JsonException exception)
-            {
-                throw new ArgumentException($"Cannot resolve '${{{placeholder}}}': the JSON path could not be evaluated. Check the field path against the captured response body.", exception);
-            }
+            var resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
             token.ThrowIfCancellationRequested();
-            if (logger.ErrorCount != errors)
-                throw new ArgumentException("A placeholder method or variable could not be evaluated. Check its arguments and value.");
-            if (resolved?.Contains("${", StringComparison.Ordinal) == true)
-                throw new ArgumentException("A binding is unresolved. Define its plan variable first, or capture its value in a preceding page.");
             return resolved;
         }
     }
 
     private sealed class PreviewLogger(Microsoft.Extensions.Logging.ILogger diagnostics) : DomainLogger
     {
-        private int _errorCount;
-        public int ErrorCount => Volatile.Read(ref _errorCount);
-
         public void Log(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
             => Log(message, level, token);
         public void Log(string message, LPSLoggingLevel level, CancellationToken token = default)
         {
-            if (level != LPSLoggingLevel.Verbose && level != LPSLoggingLevel.Information && level != LPSLoggingLevel.Warning)
-                Interlocked.Increment(ref _errorCount);
             diagnostics.Log(level switch
             {
                 LPSLoggingLevel.Verbose => LogLevel.Debug,

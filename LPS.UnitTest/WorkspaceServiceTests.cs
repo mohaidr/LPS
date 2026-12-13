@@ -1930,11 +1930,11 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(402, "", true)]
-    [InlineData(500, "private-response-value", true)]
-    [InlineData(200, "{}", false)]
-    public async Task OrderedPages_PreviewExplainsCaptureFailureWithoutSendingDependentRequest(
-        int statusCode, string responseBody, bool invalidJson)
+    [InlineData(402, "")]
+    [InlineData(500, "private-response-value")]
+    [InlineData(200, "{}")]
+    public async Task OrderedPages_PreviewSendsDependentRequestWithEmptyCaptureFallback(
+        int statusCode, string responseBody)
     {
         var sent = new List<string>();
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
@@ -1943,6 +1943,11 @@ public class WorkspaceServiceTests : IDisposable
             {
                 var path = request.RequestUri!.AbsolutePath;
                 sent.Add(path);
+                if (path == "/get")
+                {
+                    Assert.Equal("https://example.test/get?userId=", request.RequestUri.AbsoluteUri);
+                    Assert.Equal("user:", request.Headers.GetValues("X-User-Id").Single());
+                }
                 return Task.FromResult(path switch
                 {
                     "/users/1" => new HttpResponseMessage(HttpStatusCode.OK)
@@ -1953,7 +1958,11 @@ public class WorkspaceServiceTests : IDisposable
                     {
                         Content = new StringContent(responseBody, Encoding.UTF8, "application/json")
                     },
-                    _ => throw new InvalidOperationException("The dependent request must not be sent.")
+                    "/get" => new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+                    {
+                        Content = new StringContent("{\"error\":\"userId is required\"}", Encoding.UTF8, "application/json")
+                    },
+                    _ => throw new InvalidOperationException("Unexpected request.")
                 });
             });
         var iteration = new HttpIterationDto
@@ -1963,35 +1972,24 @@ public class WorkspaceServiceTests : IDisposable
             {
                 new() { Name = "FetchUser", URL = "https://example.test/users/1", HttpMethod = "GET", Capture = new() { To = "UserResponse", As = "Json" } },
                 new() { Name = "EchoPost", URL = "https://example.test/post", HttpMethod = "POST", Capture = new() { To = "PostedEcho", As = "Json" } },
-                new() { Name = "EchoGet", URL = "https://example.test/get?userId=${PostedEcho.Body.json.userId}", HttpMethod = "GET" }
+                new() {
+                    Name = "EchoGet", URL = "https://example.test/get?userId=${PostedEcho.Body.json.userId}", HttpMethod = "GET",
+                    HttpHeaders = new() { ["X-User-Id"] = "user:${PostedEcho.Body.json.userId}" }
+                }
             }
         };
         using var client = new HttpClient(handler.Object, disposeHandler: false);
 
-        var exception = await Assert.ThrowsAsync<ArgumentException>(() =>
-            CreateRequestService(client).SendAsync(iteration, CancellationToken.None));
+        var results = await CreateRequestService(client).SendAsync(iteration, CancellationToken.None);
 
-        Assert.Contains("'EchoGet' (page 3)", exception.Message);
-        Assert.Contains("${PostedEcho.Body.json.userId}", exception.Message);
-        Assert.Contains(invalidJson ? "empty or is not valid JSON" : "requested JSON field was not found", exception.Message);
-        Assert.Contains($"'EchoPost' returned HTTP {statusCode}", exception.Message);
-        if (responseBody.Length == 0)
-            Assert.Contains("with an empty response body", exception.Message);
-        if (responseBody == "private-response-value")
-            Assert.DoesNotContain(responseBody, exception.Message);
-        Assert.Equal(new[] { "/users/1", "/post" }, sent);
-
-        var handlerType = typeof(WebUiHost).Assembly.GetType("LPS.UI.Core.Web.Middleware.WorkspaceExceptionHandler", throwOnError: true)!;
-        var exceptionHandler = (IExceptionHandler)Activator.CreateInstance(handlerType, nonPublic: true)!;
-        using var services = new ServiceCollection().AddOptions().BuildServiceProvider();
-        using var body = new MemoryStream();
-        var context = new DefaultHttpContext { RequestServices = services };
-        context.Response.Body = body;
-        Assert.True(await exceptionHandler.TryHandleAsync(context, exception, CancellationToken.None));
-        Assert.Equal(400, context.Response.StatusCode);
-        body.Position = 0;
-        using var problem = await JsonDocument.ParseAsync(body);
-        Assert.Equal(exception.Message, problem.RootElement.GetProperty("title").GetString());
+        Assert.Equal(new[] { "/users/1", "/post", "/get" }, sent);
+        Assert.Equal(new[] { 200, statusCode, 422 }, results.Select(result => result.StatusCode));
+        Assert.Equal(responseBody, results[1].Body);
+        Assert.Equal("https://example.test/get?userId=", results[2].Request!.Url);
+        Assert.Equal("user:", results[2].Request!.Headers["X-User-Id"].Single());
+        Assert.Equal("{\"error\":\"userId is required\"}", results[2].Body);
+        Assert.Contains("${PostedEcho.Body.json.userId}", iteration.HttpRequests[2].URL);
+        handler.Protected().Verify("SendAsync", Times.Exactly(3), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     [Fact]
@@ -2273,7 +2271,6 @@ public class WorkspaceServiceTests : IDisposable
     [InlineData("bad-name", "String", "literal", "Name")]
     [InlineData("Count", "UnknownType", "literal", "As")]
     [InlineData("Count", "Int", "not a number", "Value")]
-    [InlineData("Count", "String", "${Missing}", "Value")]
     public async Task Environments_PreviewErrorsAddressTheEnvironmentVariable(string name, string type, string value, string field)
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
@@ -2311,7 +2308,6 @@ public class WorkspaceServiceTests : IDisposable
     [InlineData("Value", "UnknownType", "value", "As")]
     [InlineData("Value", "Int", "not a number", "Value")]
     [InlineData("Value", "Boolean", "not a boolean", "Value")]
-    [InlineData("Value", "String", "${Missing}", "Value")]
     public async Task Variables_PreviewReusesValidationAndDoesNotSendInvalidDefinitions(
         string? name, string type, string value, string field)
     {
@@ -2331,31 +2327,80 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData("${Missing}")]
-    [InlineData("${unknownMethod()}")]
-    [InlineData("${base64decode(value=not-base64)}")]
-    public async Task Variables_UnresolvedBindingsAndInvalidMethodsNeverSend(string binding)
+    [InlineData("${Missing}", "${Missing}")]
+    [InlineData("${unknownMethod()}", "")]
+    [InlineData("${base64decode(value=not-base64)}", "")]
+    public async Task Variables_PreviewSendsWithRuntimePlaceholderFallback(string binding, string expected)
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                Assert.Equal($"value:{expected}", request.Headers.GetValues("X-Value").Single());
+                Assert.Equal(expected, await request.Content!.ReadAsStringAsync(token));
+                return new HttpResponseMessage(HttpStatusCode.UnprocessableEntity) { Content = new StringContent("invalid value") };
+            });
         using var client = new HttpClient(handler.Object, disposeHandler: false);
-        await Assert.ThrowsAsync<ArgumentException>(() => CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
         {
-            URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Value"] = binding }
-        }, CancellationToken.None));
-        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+            URL = "https://example.test", HttpMethod = "POST",
+            HttpHeaders = new() { ["X-Value"] = $"value:{binding}" },
+            Payload = new() { Type = Payload.PayloadType.Raw, Raw = binding }
+        }, CancellationToken.None);
+        Assert.Equal(422, result.StatusCode);
+        Assert.Equal("invalid value", result.Body);
+        Assert.Equal($"value:{expected}", result.Request!.Headers["X-Value"].Single());
+        Assert.Equal(expected, result.Request.Body);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Variables_PreviewPreservesUnresolvedStringDefinitionsLikeRuntime(bool environment)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((request, _) =>
+            {
+                Assert.Equal("${Missing}", request.Headers.GetValues("X-Value").Single());
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var definition = new VariableDto { Name = "Value", As = "String", Value = "${Missing}" };
+        var preview = new WorkspaceRequestPreview(new HttpIterationDto
+        {
+            Name = "Preview", HttpRequest = null,
+            HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Value"] = "${Value}" } }]
+        }, Variables: environment ? [] : [definition],
+            Environments: environment ? [new() { Name = "Dev", Variables = [definition] }] : [],
+            EnvironmentName: environment ? "Dev" : null);
+
+        var result = Assert.Single(await CreateRequestService(client).SendAsync(preview, CancellationToken.None));
+
+        Assert.Equal(200, result.StatusCode);
+        Assert.Equal("${Missing}", result.Request!.Headers["X-Value"].Single());
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     [Fact]
-    public async Task Variables_CircularDefinitionsFailBeforeSending()
+    public async Task Variables_PreviewDoesNotBlockUnresolvedCircularStringDefinitions()
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((request, _) =>
+            {
+                Assert.Equal("${B}", request.Headers.GetValues("X-Value").Single());
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            });
         using var client = new HttpClient(handler.Object, disposeHandler: false);
-        await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(new HttpIterationDto
+        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
         {
             Name = "Preview", HttpRequest = null,
-            HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET" }]
-        }, [new() { Name = "A", Value = "${B}" }, new() { Name = "B", Value = "${A}" }], CancellationToken.None));
-        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+            HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Value"] = "${A}" } }]
+        }, [new() { Name = "A", Value = "${B}" }, new() { Name = "B", Value = "${A}" }], CancellationToken.None);
+        Assert.Equal(200, Assert.Single(results).StatusCode);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     private static PlanDto CreatePlan() => new()
