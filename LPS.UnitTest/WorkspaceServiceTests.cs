@@ -224,34 +224,40 @@ public class WorkspaceServiceTests : IDisposable
         resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string value, string session, CancellationToken token) => value);
         using var engineMessage = await BuildEngineMessage(request, resolver.Object);
+        byte[]? sentBody = null;
         var handler = new Mock<HttpMessageHandler>();
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .Returns<HttpRequestMessage, CancellationToken>(async (message, token) =>
             {
                 if (multipart)
                 {
-                    var expected = Assert.IsType<MultipartFormDataContent>(engineMessage.Content).ToArray();
-                    var actual = Assert.IsType<MultipartFormDataContent>(message.Content).ToArray();
-                    Assert.Equal(expected.Length, actual.Length);
-                    for (var index = 0; index < actual.Length; index++)
-                    {
-                        Assert.Equal(await expected[index].ReadAsByteArrayAsync(token), await actual[index].ReadAsByteArrayAsync(token));
-                        Assert.Equal(expected[index].Headers.ToString(), actual[index].Headers.ToString());
-                    }
-                    Assert.Contains(message.Content!.Headers.ContentType!.Parameters, parameter => parameter.Name == "boundary");
-                    Assert.Equal(bytes, await actual[1].ReadAsByteArrayAsync(token));
+                    var expected = await engineMessage.Content!.ReadAsByteArrayAsync(token);
+                    sentBody = await message.Content!.ReadAsByteArrayAsync(token);
+                    var expectedBoundary = engineMessage.Content.Headers.ContentType!.Parameters.Single(parameter => parameter.Name == "boundary").Value!.Trim('"');
+                    var actualBoundary = message.Content.Headers.ContentType!.Parameters.Single(parameter => parameter.Name == "boundary").Value!.Trim('"');
+                    Assert.Equal(Encoding.Latin1.GetString(expected).Replace(expectedBoundary, "boundary"),
+                        Encoding.Latin1.GetString(sentBody).Replace(actualBoundary, "boundary"));
                 }
                 else
                 {
-                    Assert.Equal(bytes, await message.Content!.ReadAsByteArrayAsync(token));
+                    sentBody = await message.Content!.ReadAsByteArrayAsync(token);
+                    Assert.Equal(bytes, sentBody);
                     Assert.Equal(engineMessage.Content!.Headers.ToString(), message.Content.Headers.ToString());
                 }
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
         using var client = new HttpClient(handler.Object);
         var service = CreateRequestService(client);
-        await service.SendAsync(request, CancellationToken.None);
-        await service.SendAsync(request, CancellationToken.None);
+        for (var index = 0; index < 2; index++)
+        {
+            var result = await service.SendAsync(request, CancellationToken.None);
+            var sent = Assert.IsType<WorkspaceSentRequest>(result.Request);
+            Assert.Equal(sentBody, Convert.FromBase64String(sent.Body));
+            Assert.Equal("base64", sent.BodyEncoding);
+            Assert.Equal(sentBody!.Length, sent.TotalBodyBytes);
+            Assert.False(sent.Truncated);
+            Assert.Contains(multipart ? "multipart/form-data; boundary=" : "application/octet-stream", sent.Headers["Content-Type"][0]);
+        }
         if (inferType) Assert.Null(payload.Type);
     }
 
@@ -471,6 +477,14 @@ public class WorkspaceServiceTests : IDisposable
     [InlineData(HeaderValidationMode.Strict, false, "X-Draft", "yes", false)]
     [InlineData(HeaderValidationMode.Strict, false, "Connection", "close", false)]
     [InlineData(HeaderValidationMode.Lenient, false, "X-Draft", "yes", true)]
+    [InlineData(HeaderValidationMode.Lenient, false, "Idempotency-Key", "order-123", true)]
+    [InlineData(HeaderValidationMode.Lenient, false, "Priority", "u=1", true)]
+    [InlineData(HeaderValidationMode.Lenient, false, "Sec-CH-UA-Platform", "\"Windows\"", true)]
+    [InlineData(HeaderValidationMode.Lenient, false, "Request-Id", "request-123", true)]
+    [InlineData(HeaderValidationMode.Strict, false, "Priority", "u=1", false)]
+    [InlineData(HeaderValidationMode.Lenient, false, "Priority", "u=1\r\nInjected: value", false)]
+    [InlineData(HeaderValidationMode.Strict, false, "Idempotency-Key", "order-123", false)]
+    [InlineData(HeaderValidationMode.Lenient, false, "Idempotency-Key", "order\r\nInjected: value", false)]
     [InlineData(HeaderValidationMode.Lenient, false, "Host", "example.test", false)]
     [InlineData(HeaderValidationMode.Lenient, true, "Host", "example.test", true)]
     [InlineData(HeaderValidationMode.RawPassthrough, false, "X-Draft", "yes\r\nInjected: value", false)]
@@ -489,6 +503,37 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(accepted, engineFailure == null);
         Assert.Equal(engineFailure?.GetType(), previewFailure?.GetType());
         Assert.Equal(engineMessage.ToString(), previewMessage.ToString());
+    }
+
+    [Theory]
+    [InlineData("GET", "application/json", true)]
+    [InlineData("HEAD", "application/json", true)]
+    [InlineData("GET", "not a media type", false)]
+    public void Request_LenientValidatesContentHeadersForBodylessMethods(string method, string value, bool accepted)
+    {
+        using var message = new HttpRequestMessage(new HttpMethod(method), "https://example.test");
+        var failure = Record.Exception(() =>
+            HttpHeadersService.ApplyHeader(message, "Content-Type", value, HeaderValidationMode.Lenient, false));
+        Assert.Equal(accepted, failure == null);
+        if (accepted)
+            Assert.Equal("application/json", message.Content!.Headers.ContentType!.MediaType);
+    }
+
+    [Fact]
+    public async Task Request_RejectsHeaderInjectionAfterPlaceholderResolution()
+    {
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(
+            "${Priority}", "session", It.IsAny<CancellationToken>()))
+            .ReturnsAsync("u=1\r\nInjected: value");
+        var configuration = new HttpClientConfiguration(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1),
+            1, TimeSpan.FromSeconds(30), HeaderValidationMode.Lenient, false);
+        var headers = new HttpHeadersService(configuration, resolver.Object);
+        using var message = new HttpRequestMessage(HttpMethod.Get, "https://example.test");
+
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            headers.ApplyHeadersAsync(message, "session", new() { ["Priority"] = "${Priority}" }, CancellationToken.None));
+        Assert.Empty(message.Headers);
     }
 
     [Theory]
@@ -1798,8 +1843,155 @@ public class WorkspaceServiceTests : IDisposable
 
         Assert.Equal(3, results.Count);
         Assert.Equal(new[] { "https://example.com/login", "https://shop.example/cart", "https://receipts.example/receipt" }, requests.Select(request => request.Url));
+        Assert.Equal(requests.Select(request => request.Url), results.Select(result => result.Request!.Url));
         Assert.Equal("Bearer captured-token", requests[1].Authorization);
+        Assert.Equal("Bearer captured-token", results[1].Request!.Headers["Authorization"].Single());
+        Assert.Empty(results[2].Request!.Body);
         Assert.Equal("Bearer ${Login.Body.token}", iteration.HttpRequests[1].HttpHeaders["Authorization"]);
+    }
+
+    [Fact]
+    public async Task OrderedPages_PreviewShowsResolvedSentUrlHeadersAndBodyEvenForHttpErrors()
+    {
+        const string body = "{\"userId\":1,\"username\":\"Bret\"}";
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/users/1")
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"id\":1,\"username\":\"Bret\"}", Encoding.UTF8, "application/json")
+                    };
+                Assert.Equal("https://echo.example/post?userId=1", request.RequestUri.AbsoluteUri);
+                Assert.Equal("1", request.Headers.GetValues("X-User-Id").Single());
+                Assert.Equal(body, await request.Content!.ReadAsStringAsync(token));
+                return new HttpResponseMessage(HttpStatusCode.PaymentRequired);
+            });
+        var iteration = new HttpIterationDto
+        {
+            Name = "CaptureChain", HttpRequest = null,
+            HttpRequests =
+            [
+                new() { Name = "FetchUser", URL = "https://users.example/users/1", HttpMethod = "GET", Capture = new() { To = "UserResponse", As = "Json" } },
+                new() {
+                    Name = "EchoPost", URL = "https://echo.example/post?userId=${UserResponse.Body.id}", HttpMethod = "POST",
+                    HttpHeaders = new() { ["Content-Type"] = "application/json", ["X-User-Id"] = "${UserResponse.Body.id}" },
+                    Payload = new() { Type = Payload.PayloadType.Raw, Raw = "{\"userId\":${UserResponse.Body.id},\"username\":\"${UserResponse.Body.username}\"}" }
+                }
+            ]
+        };
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        client.DefaultRequestHeaders.Add("X-Client-Default", "present");
+        var results = await CreateRequestService(client).SendAsync(iteration, CancellationToken.None);
+        var result = results[1];
+        var sent = Assert.IsType<WorkspaceSentRequest>(result.Request);
+        Assert.Equal(402, result.StatusCode);
+        Assert.Equal(0, result.BodyBytes);
+        Assert.Equal("POST", sent.Method);
+        Assert.Equal("https://echo.example/post?userId=1", sent.Url);
+        Assert.Equal("1", sent.Headers["X-User-Id"].Single());
+        Assert.Equal("present", sent.Headers["X-Client-Default"].Single());
+        Assert.Equal("application/json", sent.Headers["Content-Type"].Single());
+        Assert.Equal(body, sent.Body);
+        Assert.Equal(Encoding.UTF8.GetBytes(body), Convert.FromBase64String(sent.BodyBase64!));
+        Assert.Equal(Encoding.UTF8.GetByteCount(body), sent.TotalBodyBytes);
+        Assert.Contains("${UserResponse.Body.id}", iteration.HttpRequests[1].Payload.Raw);
+        handler.Protected().Verify("SendAsync", Times.Exactly(2), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1024 * 1024)]
+    [InlineData(1024 * 1024 + 1)]
+    public async Task Request_SentBodyPreviewIsBoundedWithoutTruncatingTheOutboundBody(int size)
+    {
+        var raw = new string('x', size);
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                Assert.Equal(raw, await request.Content!.ReadAsStringAsync(token));
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://echo.example/post", HttpMethod = "POST",
+            Payload = new() { Type = Payload.PayloadType.Raw, Raw = raw }
+        }, CancellationToken.None);
+        var sent = Assert.IsType<WorkspaceSentRequest>(result.Request);
+        Assert.Equal(Math.Min(size, 1024 * 1024), sent.BodyBytes);
+        Assert.Equal(size, sent.TotalBodyBytes);
+        Assert.Equal(size > 1024 * 1024, sent.Truncated);
+        Assert.Equal(raw[..sent.BodyBytes], sent.Body);
+        Assert.Equal(Encoding.UTF8.GetBytes(sent.Body), Convert.FromBase64String(sent.BodyBase64!));
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(402, "", true)]
+    [InlineData(500, "private-response-value", true)]
+    [InlineData(200, "{}", false)]
+    public async Task OrderedPages_PreviewExplainsCaptureFailureWithoutSendingDependentRequest(
+        int statusCode, string responseBody, bool invalidJson)
+    {
+        var sent = new List<string>();
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((request, _) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                sent.Add(path);
+                return Task.FromResult(path switch
+                {
+                    "/users/1" => new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"id\":1}", Encoding.UTF8, "application/json")
+                    },
+                    "/post" => new HttpResponseMessage((HttpStatusCode)statusCode)
+                    {
+                        Content = new StringContent(responseBody, Encoding.UTF8, "application/json")
+                    },
+                    _ => throw new InvalidOperationException("The dependent request must not be sent.")
+                });
+            });
+        var iteration = new HttpIterationDto
+        {
+            Name = "Capture chain", HttpRequest = null,
+            HttpRequests = new()
+            {
+                new() { Name = "FetchUser", URL = "https://example.test/users/1", HttpMethod = "GET", Capture = new() { To = "UserResponse", As = "Json" } },
+                new() { Name = "EchoPost", URL = "https://example.test/post", HttpMethod = "POST", Capture = new() { To = "PostedEcho", As = "Json" } },
+                new() { Name = "EchoGet", URL = "https://example.test/get?userId=${PostedEcho.Body.json.userId}", HttpMethod = "GET" }
+            }
+        };
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() =>
+            CreateRequestService(client).SendAsync(iteration, CancellationToken.None));
+
+        Assert.Contains("'EchoGet' (page 3)", exception.Message);
+        Assert.Contains("${PostedEcho.Body.json.userId}", exception.Message);
+        Assert.Contains(invalidJson ? "empty or is not valid JSON" : "requested JSON field was not found", exception.Message);
+        Assert.Contains($"'EchoPost' returned HTTP {statusCode}", exception.Message);
+        if (responseBody.Length == 0)
+            Assert.Contains("with an empty response body", exception.Message);
+        if (responseBody == "private-response-value")
+            Assert.DoesNotContain(responseBody, exception.Message);
+        Assert.Equal(new[] { "/users/1", "/post" }, sent);
+
+        var handlerType = typeof(WebUiHost).Assembly.GetType("LPS.UI.Core.Web.Middleware.WorkspaceExceptionHandler", throwOnError: true)!;
+        var exceptionHandler = (IExceptionHandler)Activator.CreateInstance(handlerType, nonPublic: true)!;
+        using var services = new ServiceCollection().AddOptions().BuildServiceProvider();
+        using var body = new MemoryStream();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Response.Body = body;
+        Assert.True(await exceptionHandler.TryHandleAsync(context, exception, CancellationToken.None));
+        Assert.Equal(400, context.Response.StatusCode);
+        body.Position = 0;
+        using var problem = await JsonDocument.ParseAsync(body);
+        Assert.Equal(exception.Message, problem.RootElement.GetProperty("title").GetString());
     }
 
     [Fact]

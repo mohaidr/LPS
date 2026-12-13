@@ -19,6 +19,7 @@ public sealed class ResponseBodyPreview : IDisposable
     public Version HttpVersion { get; internal set; } = new(1, 1);
     public IReadOnlyDictionary<string, string[]> Headers { get; internal set; }
         = new Dictionary<string, string[]>();
+    public HttpRequestPreview? Request { get; internal set; }
 
     internal int RemainingBytes => MaximumBytes - (int)_body.Length + 1;
 
@@ -39,4 +40,14 @@ public sealed record HttpResponsePreview(
     Version HttpVersion,
     IReadOnlyDictionary<string, string[]> Headers,
     byte[] Body,
-    bool Truncated);
+    bool Truncated,
+    HttpRequestPreview? Request = null);
+
+public sealed record HttpRequestPreview(
+    string Method,
+    string Url,
+    Version HttpVersion,
+    IReadOnlyDictionary<string, string[]> Headers,
+    byte[] Body,
+    bool Truncated,
+    long TotalBodyBytes);

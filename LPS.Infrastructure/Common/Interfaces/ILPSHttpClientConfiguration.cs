@@ -59,5 +59,6 @@ namespace LPS.Infrastructure.Common.Interfaces
         /// Format of the server time header value.
         /// </summary>
         public ServerTimeFormat ServerTimeFormat { get; }
+        public bool LogRequestBody => false;
     }
 }

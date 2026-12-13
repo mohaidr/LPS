@@ -198,6 +198,23 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         private Task PushMetricAsync(DataTransmissionMetricSnapshot snapshot, CancellationToken token) =>
             PublishAsync(snapshot, _metricsVariableService, _roundName, MetricName, token);
 
+        public async Task FlushAsync(CancellationToken token)
+        {
+            if (_disposed) return;
+            DataTransmissionMetricSnapshot snapshot;
+            await _semaphore.WaitAsync(token);
+            try
+            {
+                UpdateMetrics();
+                snapshot = _snapshot.CreateCopy();
+            }
+            finally
+            {
+                _semaphore.Release();
+            }
+            await PushMetricAsync(snapshot, token);
+        }
+
         // Read the canonical lifetime RequestsCount from Throughput snapshot
         private int GetRequestsCount()
         {

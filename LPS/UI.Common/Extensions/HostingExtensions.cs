@@ -324,7 +324,8 @@ namespace LPS.UI.Common.Extensions
                 headerMode: options.HeaderValidationMode!.Value,
                 allowHostOverride: options.AllowHostOverride!.Value,
                 serverTimeHeader: options.ServerTimeHeader,
-                serverTimeFormat: options.ServerTimeFormat ?? ServerTimeFormat.Auto);
+                serverTimeFormat: options.ServerTimeFormat ?? ServerTimeFormat.Auto,
+                logRequestBody: options.LogRequestBody ?? false);
         }
 
 

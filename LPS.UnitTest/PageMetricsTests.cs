@@ -30,11 +30,161 @@ using LPS.Infrastructure.VariableServices.VariableHolders;
 using LPS.UI.Core.Services;
 using Moq;
 using Xunit.Abstractions;
+using LPS.Infrastructure.FailureEvaluator;
+using LPS.Infrastructure.Monitoring.TerminationServices;
 
 namespace LPS.UnitTest;
 
 public sealed class PageMetricsTests(ITestOutputHelper output)
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailureEvaluation_DefaultRulesCountEveryResponseBeforeCachingTerminalStatus(bool firstPageFails)
+    {
+        using var fixture = new Fixture(includeThirdPage: true);
+        var pages = fixture.Iteration.HttpRequests;
+        await fixture.RecordAsync(pages[0].Id, firstPageFails ? HttpStatusCode.InternalServerError : HttpStatusCode.OK, 10);
+        await fixture.RecordAsync(pages[1].Id, HttpStatusCode.OK, 20);
+        await fixture.RecordAsync(pages[2].Id, firstPageFails ? HttpStatusCode.OK : HttpStatusCode.InternalServerError, 30);
+        var commands = new Mock<ICommandStatusMonitor<HttpIteration>>();
+        commands.Setup(service => service.QueryAsync(fixture.Iteration))
+            .ReturnsAsync(new List<CommandExecutionStatus> { CommandExecutionStatus.Completed });
+        var rules = new Mock<IRuleService>();
+        rules.Setup(service => service.IsErrorStatusCode(It.IsAny<HttpIteration>(), It.IsAny<string>(), It.IsAny<int>()))
+            .Returns<HttpIteration, string, int>((_, _, code) => code >= 400);
+        var fetcher = new MetricFetcher(Mock.Of<ICustomGrpcClientFactory>(),
+            Mock.Of<IClusterConfiguration>(), fixture.Factory);
+        var failure = new IterationFailureEvaluator(commands.Object, fixture.Master, fixture.Discovery,
+            fixture.Logger, fixture.Operation, fetcher, rules.Object, Mock.Of<IExpressionEvaluator>());
+        using var cancellation = new CancellationTokenSource();
+        var status = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), failure,
+            commands.Object, fixture.Live, cancellation, fixture.Logger, fixture.Service);
+
+        Assert.True(await status.IsFailedAsync(fixture.Iteration));
+        Assert.Equal(EntityExecutionStatus.Failed, await status.GetTerminalStatusAsync(fixture.Iteration));
+        Assert.Equal(3, fixture.Parent.OfType<ResponseCodeMetricAggregator>().Single()
+            .GetCumulativeData()!.ResponseSummaries.Sum(summary => summary.Count));
+        Assert.True(fixture.Live.TryGetLatest(fixture.Iteration.Id, LPSMetricType.Throughput,
+            out ThroughputMetricSnapshot throughput));
+        Assert.Equal(3, throughput.RequestsCount);
+        Assert.Equal(2, throughput.SuccessfulRequestCount);
+        Assert.Equal(1, throughput.FailedRequestsCount);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailureEvaluation_ReconcilesEveryResponseBeforeCachingTerminalStatus(bool firstPageFails)
+    {
+        using var fixture = new Fixture(includeThirdPage: true, failureRules: [new FailureRule("ErrorRate > 0.05")]);
+        var pages = fixture.Iteration.HttpRequests;
+        await fixture.RecordAsync(pages[0].Id, firstPageFails ? HttpStatusCode.InternalServerError : HttpStatusCode.OK, 10);
+        await fixture.RecordAsync(pages[1].Id, HttpStatusCode.OK, 20);
+        await fixture.RecordAsync(pages[2].Id, firstPageFails ? HttpStatusCode.OK : HttpStatusCode.InternalServerError, 30);
+        var commands = new Mock<ICommandStatusMonitor<HttpIteration>>();
+        commands.Setup(service => service.QueryAsync(fixture.Iteration))
+            .ReturnsAsync(new List<CommandExecutionStatus> { CommandExecutionStatus.Completed });
+        var fetcher = new Mock<IMetricFetcher>();
+        fetcher.Setup(service => service.GetMetricValueAsync(It.IsAny<string>(), "ErrorRate",
+                It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                Assert.True(fixture.Live.TryGetLatest(fixture.Iteration.Id, LPSMetricType.ResponseCode, out ResponseCodeMetricSnapshot snapshot));
+                Assert.Equal(3, snapshot.ResponseSummaries.Sum(summary => summary.Count));
+                return 1d / 3;
+            });
+        var failure = new IterationFailureEvaluator(commands.Object, fixture.Master, fixture.Discovery,
+            fixture.Logger, fixture.Operation, fetcher.Object, Mock.Of<IRuleService>(),
+            Mock.Of<IExpressionEvaluator>());
+        using var cancellation = new CancellationTokenSource();
+        var status = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), failure,
+            commands.Object, fixture.Live, cancellation, fixture.Logger, fixture.Service);
+
+        Assert.Equal(EntityExecutionStatus.Failed, await status.GetTerminalStatusAsync(fixture.Iteration));
+        Assert.Equal(EntityExecutionStatus.Failed, await status.GetTerminalStatusAsync(fixture.Iteration));
+        fetcher.Verify(service => service.GetMetricValueAsync(It.IsAny<string>(), "ErrorRate",
+            It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task FailureEvaluation_DoesNotTurnQueryErrorsIntoSuccess()
+    {
+        using var fixture = new Fixture();
+        var commands = new Mock<ICommandStatusMonitor<HttpIteration>>();
+        commands.Setup(service => service.QueryAsync(fixture.Iteration))
+            .ReturnsAsync(new List<CommandExecutionStatus> { CommandExecutionStatus.Completed });
+        var failure = new Mock<IIterationFailureEvaluator>();
+        failure.Setup(service => service.EvaluateFailureAsync(fixture.Iteration, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Metrics query failed"));
+        using var cancellation = new CancellationTokenSource();
+        var status = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), failure.Object,
+            commands.Object, fixture.Live, cancellation, fixture.Logger, fixture.Service);
+
+        Assert.Equal(EntityExecutionStatus.Failed, await status.GetTerminalStatusAsync(fixture.Iteration));
+    }
+
+    [Fact]
+    public async Task TerminalStatus_DoesNotFinalizeMetricsWhileCommandsAreOngoing()
+    {
+        using var fixture = new Fixture();
+        var commands = new Mock<ICommandStatusMonitor<HttpIteration>>();
+        commands.Setup(service => service.QueryAsync(fixture.Iteration))
+            .ReturnsAsync(new List<CommandExecutionStatus> { CommandExecutionStatus.Ongoing });
+        var metrics = new Mock<IMetricsService>(MockBehavior.Strict);
+        var failure = new Mock<IIterationFailureEvaluator>(MockBehavior.Strict);
+        using var cancellation = new CancellationTokenSource();
+        var status = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), failure.Object,
+            commands.Object, fixture.Live, cancellation, fixture.Logger, metrics.Object);
+
+        Assert.Equal(EntityExecutionStatus.Ongoing, await status.GetTerminalStatusAsync(fixture.Iteration));
+        metrics.VerifyNoOtherCalls();
+        failure.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task TerminalStatus_DoesNotCacheSuccessWhenFinalMetricPublicationFails()
+    {
+        using var fixture = new Fixture();
+        await fixture.RecordAsync(fixture.Iteration.HttpRequests[0].Id, HttpStatusCode.OK, 10);
+        fixture.Variables.Setup(service => service.PutMetricAsync(It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("Final metric publication failed"));
+        var commands = new Mock<ICommandStatusMonitor<HttpIteration>>();
+        commands.Setup(service => service.QueryAsync(fixture.Iteration))
+            .ReturnsAsync(new List<CommandExecutionStatus> { CommandExecutionStatus.Completed });
+        var failure = new Mock<IIterationFailureEvaluator>(MockBehavior.Strict);
+        using var cancellation = new CancellationTokenSource();
+        var status = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), failure.Object,
+            commands.Object, fixture.Live, cancellation, fixture.Logger, fixture.Service);
+
+        Assert.Equal(EntityExecutionStatus.Failed, await status.GetTerminalStatusAsync(fixture.Iteration));
+        Assert.Equal(EntityExecutionStatus.Failed, await status.GetTerminalStatusAsync(fixture.Iteration));
+        failure.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task Termination_DoesNotEvaluateMetricsBeforeDiscoveryRegistration()
+    {
+        using var fixture = new Fixture();
+        var iteration = new HttpIteration(new HttpIteration.SetupCommand
+        {
+            Name = "Not registered", Mode = IterationMode.R, RequestCount = 1,
+            TerminationRules = [new TerminationRule("ErrorRate > 0.1", TimeSpan.Zero)]
+        }, Mock.Of<IExpressionEvaluator>(), fixture.Logger, fixture.Operation);
+        iteration.SetHttpRequest(new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.com"), HttpMethod = "GET"
+        }, fixture.Logger, fixture.Operation));
+        var fetcher = new Mock<IMetricFetcher>(MockBehavior.Strict);
+        var termination = new HttpIterationTerminationCheckerService(fixture.Discovery,
+            Mock.Of<ICustomGrpcClientFactory>(), Mock.Of<IClusterConfiguration>(), fixture.Master,
+            fixture.Logger, fixture.Operation, fetcher.Object, Mock.Of<IExpressionEvaluator>());
+
+        Assert.False(await termination.IsTerminationRequiredAsync(iteration));
+        fetcher.VerifyNoOtherCalls();
+    }
+
     [Theory]
     [InlineData("https://default.example/api", "https://other.example/cart?item=1", "https://other.example/cart?item=1")]
     [InlineData("https://default.example/api", "/cart", "https://default.example/api/cart")]
@@ -582,7 +732,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
             fixture.Master, Mock.Of<ICustomGrpcClientFactory>(), fixture.Operation, fixture.Logger);
         using var cancellation = new CancellationTokenSource();
         var statuses = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), Mock.Of<IIterationFailureEvaluator>(),
-            commandMonitor, fixture.Live, cancellation);
+            commandMonitor, fixture.Live, cancellation, fixture.Logger, fixture.Service);
         var windowQueue = new WindowedMetricsQueue();
         var cumulativeQueue = new CumulativeMetricsQueue();
         var windowStore = new HistoricalWindowedMetricDataStore(fixture.Logger, fixture.Operation);
@@ -882,11 +1032,12 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         public IHostMetricsService HostService => _hostService;
         public IReadOnlyList<IMetricAggregator> Parent => Factory.GetOrCreate(Iteration, "Main");
 
-        public Fixture(int publishIntervalMs = 3_600_000, bool includeThirdPage = false, Func<int, bool>? errorStatus = null)
+        public Fixture(int publishIntervalMs = 3_600_000, bool includeThirdPage = false, Func<int, bool>? errorStatus = null,
+            ICollection<FailureRule>? failureRules = null)
         {
             Iteration = new HttpIteration(new HttpIteration.SetupCommand
             {
-                Name = "Sequence", Mode = IterationMode.R, RequestCount = 2
+                Name = "Sequence", Mode = IterationMode.R, RequestCount = 2, FailureRules = failureRules ?? []
             }, Mock.Of<IExpressionEvaluator>(), Logger, Operation);
             var requests = new[]
             {

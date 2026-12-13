@@ -29,7 +29,9 @@ namespace LPS.Infrastructure.LPSClients.HeaderServices
         private static readonly HashSet<string> LenientAllowList = new(StringComparer.OrdinalIgnoreCase)
         {
             "User-Agent","Referer","Referrer","Cookie","Origin","Pragma","Warning",
-            "Traceparent","Tracestate","X-Request-Id","X-Correlation-Id",
+            "Traceparent","Tracestate","Idempotency-Key","X-Request-Id","X-Correlation-Id",
+            "Request-Id","Priority","Upgrade-Insecure-Requests","Sec-CH-UA","Sec-CH-UA-Mobile","Sec-CH-UA-Platform",
+            "Sec-Fetch-Dest","Sec-Fetch-Mode","Sec-Fetch-Site","Sec-Fetch-User",
             "X-B3-TraceId","X-B3-SpanId","X-B3-ParentSpanId","X-B3-Sampled","X-B3-Flags",
             "X-*","x-amz-*","x-ms-*","x-goog-*","cf-*","fastly-*","akamai-*"
         };
@@ -70,10 +72,14 @@ namespace LPS.Infrastructure.LPSClients.HeaderServices
 
         private static void ApplyResolvedHeader(HttpRequestMessage message, string name, string value, HeaderValidationMode mode, bool allowHostOverride)
         {
+            if (!IsSafeHeaderPair(name, value))
+                throw new NotSupportedException($"Unsafe or empty header: '{name}'.");
+
             var method = message.Method?.Method ?? "GET";
             bool supportContentHeaders = method.Equals("POST", StringComparison.OrdinalIgnoreCase)
                 || method.Equals("PUT", StringComparison.OrdinalIgnoreCase)
-                || method.Equals("PATCH", StringComparison.OrdinalIgnoreCase);
+                || method.Equals("PATCH", StringComparison.OrdinalIgnoreCase)
+                || mode == HeaderValidationMode.Lenient;
 
             if (name.Equals("Host", StringComparison.OrdinalIgnoreCase))
             {

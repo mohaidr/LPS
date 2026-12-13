@@ -176,9 +176,20 @@ public sealed class WorkspaceRequestService(
                 {
                     preview = await engine.SendPreviewAsync(request, MaximumBodyBytes, token, certificateClient);
                 }
-                catch (NotSupportedException exception)
+                catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
                 {
-                    throw new ArgumentException(exception.Message, exception);
+                    var page = results.Count + 1;
+                    var name = string.IsNullOrWhiteSpace(draft.Name) ? $"page {page}" : $"'{draft.Name}' (page {page})";
+                    var message = $"Request {name} could not be sent. {exception.Message}";
+                    if (results.Count > 0)
+                    {
+                        var previous = results[^1];
+                        var previousName = requests[results.Count - 1].Name;
+                        var previousLabel = string.IsNullOrWhiteSpace(previousName) ? $"page {results.Count}" : $"'{previousName}'";
+                        message += $" The preceding request {previousLabel} returned HTTP {previous.StatusCode}" +
+                            (previous.BodyBytes == 0 ? " with an empty response body." : ".");
+                    }
+                    throw new ArgumentException(message, exception);
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
@@ -246,18 +257,33 @@ public sealed class WorkspaceRequestService(
 
     private static async Task<WorkspaceRequestResult> FormatPreviewAsync(HttpResponsePreview preview, double elapsed, CancellationToken token)
     {
-        using var content = new ByteArrayContent(preview.Body);
-        if (preview.Headers.TryGetValue("Content-Type", out var types))
+        var responseBody = await FormatBodyAsync(preview.Body, preview.Headers, token);
+        WorkspaceSentRequest? sent = null;
+        if (preview.Request is { } request)
+        {
+            var requestBody = await FormatBodyAsync(request.Body, request.Headers, token);
+            sent = new(request.Method, request.Url, request.HttpVersion.ToString(), request.Headers,
+                requestBody.Body, requestBody.Encoding, request.Body.Length, request.Truncated,
+                request.TotalBodyBytes, requestBody.Base64);
+        }
+        return new((int)preview.Response.StatusCode, preview.Response.StatusMessage ?? "", preview.HttpVersion.ToString(),
+            preview.Headers, responseBody.Body, responseBody.Encoding, preview.Body.Length, preview.Truncated, elapsed,
+            responseBody.Base64, sent);
+    }
+
+    private static async Task<(string Body, string Encoding, string? Base64)> FormatBodyAsync(
+        byte[] bytes, IReadOnlyDictionary<string, string[]> headers, CancellationToken token)
+    {
+        using var content = new ByteArrayContent(bytes);
+        if (headers.TryGetValue("Content-Type", out var types))
             content.Headers.TryAddWithoutValidation("Content-Type", types);
         var mediaType = content.Headers.ContentType?.MediaType;
         var text = mediaType == null || mediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
             || mediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
             || mediaType.Contains("xml", StringComparison.OrdinalIgnoreCase)
             || mediaType is "application/javascript" or "application/x-www-form-urlencoded";
-        var body = text ? await content.ReadAsStringAsync(token) : Convert.ToBase64String(preview.Body);
-        return new((int)preview.Response.StatusCode, preview.Response.StatusMessage ?? "", preview.HttpVersion.ToString(),
-            preview.Headers, body, text ? "text" : "base64", preview.Body.Length, preview.Truncated, elapsed,
-            text ? Convert.ToBase64String(preview.Body) : null);
+        var body = text ? await content.ReadAsStringAsync(token) : Convert.ToBase64String(bytes);
+        return (body, text ? "text" : "base64", text ? Convert.ToBase64String(bytes) : null);
     }
 
     private static X509Certificate2? LoadCertificate(DomainRequest request)
@@ -310,7 +336,23 @@ public sealed class WorkspaceRequestService(
                     throw new ArgumentException("An unknown or invalid placeholder method was used.");
             }
             var errors = logger.ErrorCount;
-            var resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
+            string resolved;
+            try
+            {
+                resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
+            }
+            catch (Newtonsoft.Json.JsonReaderException exception)
+            {
+                throw new ArgumentException($"Cannot resolve '${{{placeholder}}}': the captured or configured value is empty or is not valid JSON. Check the source response's HTTP status and body.", exception);
+            }
+            catch (KeyNotFoundException exception)
+            {
+                throw new ArgumentException($"Cannot resolve '${{{placeholder}}}': the requested JSON field was not found. Check the field path against the captured response body.", exception);
+            }
+            catch (Newtonsoft.Json.JsonException exception)
+            {
+                throw new ArgumentException($"Cannot resolve '${{{placeholder}}}': the JSON path could not be evaluated. Check the field path against the captured response body.", exception);
+            }
             token.ThrowIfCancellationRequested();
             if (logger.ErrorCount != errors)
                 throw new ArgumentException("A placeholder method or variable could not be evaluated. Check its arguments and value.");

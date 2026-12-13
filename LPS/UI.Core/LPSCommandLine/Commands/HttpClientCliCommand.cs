@@ -66,7 +66,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     HeaderValidationMode = updatedClientOptions.HeaderValidationMode ?? _clientOptions.Value.HeaderValidationMode,
                     AllowHostOverride = updatedClientOptions.AllowHostOverride ?? _clientOptions.Value.AllowHostOverride,
                     ServerTimeHeader = updatedClientOptions.ServerTimeHeader ?? _clientOptions.Value.ServerTimeHeader,
-                    ServerTimeFormat = updatedClientOptions.ServerTimeFormat ?? _clientOptions.Value.ServerTimeFormat
+                    ServerTimeFormat = updatedClientOptions.ServerTimeFormat ?? _clientOptions.Value.ServerTimeFormat,
+                    LogRequestBody = updatedClientOptions.LogRequestBody ?? _clientOptions.Value.LogRequestBody
                 };
 
                 var validationResults = httpClientValidator.Validate(clientOptions);
@@ -92,6 +93,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     option.AllowHostOverride = clientOptions.AllowHostOverride;
                     option.ServerTimeHeader = clientOptions.ServerTimeHeader;
                     option.ServerTimeFormat = clientOptions.ServerTimeFormat;
+                    option.LogRequestBody = clientOptions.LogRequestBody;
                 });
 
                 _logger.Log(
@@ -103,7 +105,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     $"HeaderValidationMode={clientOptions.HeaderValidationMode}, " +
                     $"AllowHostOverride={clientOptions.AllowHostOverride}, " +
                     $"ServerTimeHeader={clientOptions.ServerTimeHeader ?? "(not set)"}, " +
-                    $"ServerTimeFormat={clientOptions.ServerTimeFormat}",
+                    $"ServerTimeFormat={clientOptions.ServerTimeFormat}, " +
+                    $"LogRequestBody={clientOptions.LogRequestBody ?? false}",
                     LPSLoggingLevel.Information);
 
             }, new HttpClientBinder());

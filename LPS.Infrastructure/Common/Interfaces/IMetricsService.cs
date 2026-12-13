@@ -15,6 +15,12 @@ namespace LPS.Infrastructure.Common.Interfaces
     public interface IMetricsService
     {
         ValueTask UpdateSequenceMetricsAsync(Guid requestId, bool started, double elapsedMs, bool completed, CancellationToken token);
+
+        /// <summary>
+        /// Publishes current local iteration metrics before terminal status evaluation.
+        /// </summary>
+        Task FinalizeIterationMetricsAsync(Guid iterationId, CancellationToken token);
+
         /// <summary>
         /// Attempts to increment the active connections count for the specified request.
         /// </summary>

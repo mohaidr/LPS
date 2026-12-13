@@ -45,6 +45,10 @@ namespace LPS.Infrastructure.Logger
         }
         private int _loggingCancellationCount;
         private string _cancellationErrorMessage;
+        public bool IsEnabled(LPSLoggingLevel level) =>
+            (_config.EnableConsoleLogging && level >= _config.ConsoleLoggingLevel) ||
+            (!_config.DisableFileLogging && level >= _config.LoggingLevel);
+
         public async Task LogAsync(string eventId, string diagnosticMessage, LPSLoggingLevel level, CancellationToken token = default)
         {
             // Early gate: skip the escape/format/timestamp work entirely when no sink will emit

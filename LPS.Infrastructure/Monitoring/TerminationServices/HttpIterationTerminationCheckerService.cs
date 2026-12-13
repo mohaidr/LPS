@@ -74,11 +74,11 @@ namespace LPS.Infrastructure.Monitoring.TerminationServices
                     .Discover(r => r.IterationId == httpIteration.Id && r.RequestId == httpIteration.HttpRequest?.Id)
                     .FirstOrDefault()?.FullyQualifiedName;
 
+                if (fqdn == null)
+                    return false;
+
                 if (_nodeMetadata.NodeType == Nodes.NodeType.Worker)
                 {
-                    if (fqdn == null)
-                        throw new ArgumentException(nameof(fqdn));
-
                     return await _grpcTermClient.IsTerminatedAsync(fqdn);
                 }
 
@@ -135,6 +135,9 @@ namespace LPS.Infrastructure.Monitoring.TerminationServices
                                 return true;
                             }
                         }
+
+                        if (string.IsNullOrWhiteSpace(rule.Metric))
+                            continue;
 
                         // Step 2: Parse and evaluate the metric condition
                         var (metricName, op, threshold, thresholdMax) = GetOrParseCached(rule.Metric);

@@ -50,6 +50,7 @@ namespace LPS.UI.Core.LPSCommandLine.Bindings
                 ClientTimeoutInSeconds = bindingContext.ParseResult.GetValueForOption(_clientTimeoutOption),
                 ServerTimeHeader = bindingContext.ParseResult.GetValueForOption(_serverTimeHeaderOption),
                 ServerTimeFormat = bindingContext.ParseResult.GetValueForOption(_serverTimeFormatOption),
+                LogRequestBody = bindingContext.ParseResult.GetValueForOption(CommandLineOptions.LPSHttpClientCommandOptions.LogRequestBodyOption),
             };
     }
 }

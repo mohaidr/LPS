@@ -8,8 +8,6 @@ using System.Net;
 using System.Threading.Tasks;
 using LPS.Domain.Common.Interfaces;
 using LPS.Domain.Domain.Common.Enums;
-using LPS.Infrastructure.GRPCClients.Factory;
-using LPS.Infrastructure.GRPCClients;
 using LPS.Infrastructure.Nodes;
 using System.Threading;
 using LPS.Infrastructure.Monitoring;  // For MetricParser and IFailureRulesService
@@ -24,8 +22,6 @@ namespace LPS.Infrastructure.FailureEvaluator
 
         private readonly ICommandStatusMonitor<HttpIteration> _commandStatusMonitor;
         private readonly INodeMetadata _nodeMetadata;
-        private readonly IClusterConfiguration _clusterConfig;
-        private readonly ICustomGrpcClientFactory _grpcClientFactory;
         private readonly IEntityDiscoveryService _discoveryService;
         private readonly ILogger _logger;
         private readonly IRuntimeOperationIdProvider _runtimeOperationIdProvider;
@@ -39,8 +35,6 @@ namespace LPS.Infrastructure.FailureEvaluator
         public IterationFailureEvaluator(
             ICommandStatusMonitor<HttpIteration> commandStatusMonitor,
             INodeMetadata nodeMetadata,
-            IClusterConfiguration clusterConfig,
-            ICustomGrpcClientFactory grpcClientFactory,
             IEntityDiscoveryService discoveryService,
             ILogger logger,
             IRuntimeOperationIdProvider runtimeOperationIdProvider,
@@ -50,8 +44,6 @@ namespace LPS.Infrastructure.FailureEvaluator
         {
             _commandStatusMonitor = commandStatusMonitor;
             _nodeMetadata = nodeMetadata;
-            _clusterConfig = clusterConfig;
-            _grpcClientFactory = grpcClientFactory;
             _discoveryService = discoveryService;
             _logger = logger;
             _runtimeOperationIdProvider = runtimeOperationIdProvider;
@@ -109,7 +101,7 @@ namespace LPS.Infrastructure.FailureEvaluator
                     $"IterationFailureEvaluator failed to check thresholds\n {ex}",
                     LPSLoggingLevel.Error,
                     token);
-                return false;
+                throw;
             }
         }
 
@@ -148,6 +140,9 @@ namespace LPS.Infrastructure.FailureEvaluator
                             }
                         }
 
+                        if (string.IsNullOrWhiteSpace(rule.Metric))
+                            continue;
+
                         // Step 2: Parse and evaluate the metric condition
                         var (metricName, op, threshold, thresholdMax) = GetOrParseCached(rule.Metric);
 
@@ -177,6 +172,7 @@ namespace LPS.Infrastructure.FailureEvaluator
                             $"Invalid failure rule '{rule.Metric}': {ex.Message}",
                             LPSLoggingLevel.Error,
                             token);
+                        throw;
                     }
                 }
 
@@ -189,7 +185,7 @@ namespace LPS.Infrastructure.FailureEvaluator
                     $"Failed to evaluate inline failure rules: {ex.Message}",
                     LPSLoggingLevel.Error,
                     token);
-                return false;
+                throw;
             }
         }
 
@@ -215,9 +211,7 @@ namespace LPS.Infrastructure.FailureEvaluator
                     return false;
                 }
 
-                var grpcClient = _grpcClientFactory.GetClient<GrpcMetricsQueryServiceClient>(_clusterConfig.MasterNodeIP);
-                var respCodes = await grpcClient.GetResponseCodesAsync(fqdn, token);
-                var respSummaries = respCodes?.Responses?.SingleOrDefault()?.Summaries;
+                var respSummaries = await _metricFetcher.GetResponseSummariesAsync(iteration.Id, fqdn, token);
 
                 if (respSummaries == null || respSummaries.Count == 0)
                 {
@@ -231,11 +225,11 @@ namespace LPS.Infrastructure.FailureEvaluator
                     return false;
                 }
 
-                int total = 0, serverErrors = 0, allErrors = 0;
+                long total = 0, serverErrors = 0, allErrors = 0;
 
                 foreach (var s in respSummaries)
                 {
-                    int count = s.Count;
+                    long count = s.Count;
                     total += count;
 
                     int codeInt;
@@ -327,7 +321,7 @@ namespace LPS.Infrastructure.FailureEvaluator
                     $"Failed to evaluate default failure rules: {ex.Message}",
                     LPSLoggingLevel.Error,
                     token);
-                return false;
+                throw;
             }
         }
 

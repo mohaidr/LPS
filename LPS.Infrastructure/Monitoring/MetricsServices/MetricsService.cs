@@ -54,6 +54,22 @@ namespace LPS.Infrastructure.Monitoring.MetricsServices
             }
         }
 
+        public async Task FinalizeIterationMetricsAsync(Guid iterationId, CancellationToken token)
+        {
+            if (!_metricAggregatorFactory.TryGet(iterationId, out var aggregators))
+                return;
+
+            // Publish response counts first; throughput derives its outcomes from that snapshot.
+            foreach (var responses in aggregators.OfType<ResponseCodeMetricAggregator>())
+                await responses.FlushAsync(token);
+            foreach (var throughput in aggregators.OfType<ThroughputMetricAggregator>())
+                await throughput.ReconcileAsync(token);
+            foreach (var duration in aggregators.OfType<DurationMetricAggregator>())
+                await duration.FlushAsync(token);
+            foreach (var transmission in aggregators.OfType<DataTransmissionMetricAggregator>())
+                await transmission.FlushAsync(token);
+        }
+
         public async ValueTask<bool> TryIncreaseConnectionsCountAsync(Guid requestId, CancellationToken token)
         {
             bool? updated = null;

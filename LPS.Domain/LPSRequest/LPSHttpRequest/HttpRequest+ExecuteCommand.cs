@@ -77,7 +77,7 @@ namespace LPS.Domain
                     {
                         await _skippedRequestReporter.ReportSkippedRequestAsync(entity.Id, token);
 
-                        await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Request for URL {entity.Url.Url} has been skipped because the condition '{entity.SkipIf}' evaluated to true.", LPSLoggingLevel.Warning, token);
+                        await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Client: {_httpClientService.SessionId} - Request ID: {entity.Id} - Request: '{entity.Name}' - Skipped because the condition '{entity.SkipIf}' evaluated to true. No request sent.", LPSLoggingLevel.Warning, token);
                         _executionStatus = CommandExecutionStatus.Skipped;
                         return;
                     }
@@ -90,9 +90,13 @@ namespace LPS.Domain
                     while (true)
                     {
                         attempt++;
+                        if (_logger.IsEnabled(LPSLoggingLevel.Verbose))
+                            await _logger.LogAsync(_runtimeOperationIdProvider.OperationId,
+                                $"Client: {_httpClientService.SessionId} - Request ID: {entity.Id} - Request: '{entity.Name}' - Attempt: {attempt} - Starting request.",
+                                LPSLoggingLevel.Verbose, token);
                         try
                         {
-                            await entity.ExecuteAsync(this, token);
+                            await entity.ExecuteAsync(this, attempt, token);
                         }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
                         {
@@ -102,6 +106,10 @@ namespace LPS.Domain
                         {
                             entity.HasFailed = true;
                         }
+                        if (_logger.IsEnabled(LPSLoggingLevel.Verbose))
+                            await _logger.LogAsync(_runtimeOperationIdProvider.OperationId,
+                                $"Client: {_httpClientService.SessionId} - Request ID: {entity.Id} - Request: '{entity.Name}' - Attempt: {attempt} - {(entity.HasFailed ? "Failed" : "Succeeded")}.",
+                                LPSLoggingLevel.Verbose, token);
 
                         bool shouldRetry = await ShouldRetryAsync(entity, token);
                         bool hasRetriesLeft = attempt <= (entity.Retry?.MaxRetries ?? 0);
@@ -112,7 +120,7 @@ namespace LPS.Domain
                         int delayInMs = CalculateRetryDelayInMs(entity, attempt);
                         await _logger.LogAsync(
                             _runtimeOperationIdProvider.OperationId,
-                            $"RetryIf for URL {entity.Url.Url} evaluated to true. Retrying attempt {attempt}/{entity.Retry?.MaxRetries ?? 0} in {delayInMs} ms.",
+                            $"Client: {_httpClientService.SessionId} - Request ID: {entity.Id} - Request: '{entity.Name}' - Attempt: {attempt} - RetryIf evaluated to true. Retrying attempt {attempt + 1} in {delayInMs} ms.",
                             LPSLoggingLevel.Warning,
                             token);
 
@@ -191,7 +199,7 @@ namespace LPS.Domain
             }
         }
 
-        async private Task ExecuteAsync(ExecuteCommand command, CancellationToken token)
+        async private Task ExecuteAsync(ExecuteCommand command, int attempt, CancellationToken token)
         {
             if (this.IsValid)
             {
@@ -204,7 +212,9 @@ namespace LPS.Domain
                         throw new InvalidOperationException("Http Client Is Not Defined");
                     }
 
-                    var response = await command.HttpClientService.SendAsync(this, token);
+                    var response = command.HttpClientService is IRequestAttemptClientService<HttpRequest, HttpResponse> attempts
+                        ? await attempts.SendAsync(this, attempt, token)
+                        : await command.HttpClientService.SendAsync(this, token);
                     if (response.IsSuccessStatusCode)
                         this.HasFailed = false; // HasFailed is not valid property here, think of this as an entity you just fetch from DB to execute, so this has to change
                     else

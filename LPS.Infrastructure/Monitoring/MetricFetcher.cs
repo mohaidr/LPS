@@ -2,8 +2,10 @@ using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.GRPCClients;
 using LPS.Infrastructure.GRPCClients.Factory;
 using LPS.Infrastructure.Nodes;
+using LPS.Infrastructure.Monitoring.Metrics;
 using LPS.Protos.Shared;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,20 +13,41 @@ using System.Threading.Tasks;
 namespace LPS.Infrastructure.Monitoring
 {
     /// <summary>
-    /// Fetches metric values from the gRPC metrics service.
+    /// Fetches metric values through gRPC and prefers local aggregators for current response counts.
     /// Centralized implementation to eliminate code duplication across evaluators.
     /// </summary>
     public class MetricFetcher : IMetricFetcher
     {
         private readonly ICustomGrpcClientFactory _grpcClientFactory;
         private readonly IClusterConfiguration _clusterConfig;
+        private readonly IMetricAggregatorFactory _metricAggregatorFactory;
 
         public MetricFetcher(
             ICustomGrpcClientFactory grpcClientFactory,
-            IClusterConfiguration clusterConfig)
+            IClusterConfiguration clusterConfig,
+            IMetricAggregatorFactory metricAggregatorFactory)
         {
             _grpcClientFactory = grpcClientFactory ?? throw new ArgumentNullException(nameof(grpcClientFactory));
             _clusterConfig = clusterConfig ?? throw new ArgumentNullException(nameof(clusterConfig));
+            _metricAggregatorFactory = metricAggregatorFactory ?? throw new ArgumentNullException(nameof(metricAggregatorFactory));
+        }
+
+        public async Task<IReadOnlyCollection<(string HttpStatusCode, long Count)>> GetResponseSummariesAsync(
+            Guid iterationId, string fqdn, CancellationToken token)
+        {
+            if (_metricAggregatorFactory.TryGet(iterationId, out var aggregators))
+            {
+                var responses = aggregators.OfType<ResponseCodeMetricAggregator>().Single().GetCumulativeData()
+                    ?? throw new InvalidOperationException($"Response metrics are unavailable for iteration '{iterationId}'.");
+                return responses.ResponseSummaries
+                    .Select(summary => (summary.HttpStatusCode.ToString(), summary.Count)).ToArray();
+            }
+
+            var grpcClient = _grpcClientFactory.GetClient<GrpcMetricsQueryServiceClient>(_clusterConfig.MasterNodeIP);
+            var respCodes = await grpcClient.GetResponseCodesAsync(fqdn, token);
+            return respCodes?.Responses?.SingleOrDefault()?.Summaries
+                .Select(summary => (summary.HttpStatusCode, (long)summary.Count)).ToArray()
+                ?? Array.Empty<(string HttpStatusCode, long Count)>();
         }
 
         /// <summary>

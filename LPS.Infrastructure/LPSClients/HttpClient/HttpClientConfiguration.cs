@@ -39,7 +39,8 @@ namespace LPS.Infrastructure.LPSClients
             HeaderValidationMode headerMode,
             bool allowHostOverride = false,
             string? serverTimeHeader = null,
-            ServerTimeFormat serverTimeFormat = ServerTimeFormat.Auto)
+            ServerTimeFormat serverTimeFormat = ServerTimeFormat.Auto,
+            bool logRequestBody = false)
         {
             PooledConnectionLifetime = pooledConnectionLifetime;
             PooledConnectionIdleTimeout = pooledConnectionIdleTimeout;
@@ -49,6 +50,7 @@ namespace LPS.Infrastructure.LPSClients
             AllowHostOverride = allowHostOverride;
             ServerTimeHeader = serverTimeHeader;
             ServerTimeFormat = serverTimeFormat;
+            LogRequestBody = logRequestBody;
         }
 
         public static HttpClientConfiguration GetDefaultInstance()
@@ -82,5 +84,6 @@ namespace LPS.Infrastructure.LPSClients
         /// Format of the server time header value.
         /// </summary>
         public ServerTimeFormat ServerTimeFormat { get; }
+        public bool LogRequestBody { get; }
     }
 }

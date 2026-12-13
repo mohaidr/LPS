@@ -122,48 +122,21 @@ namespace LPS.Domain
             }
         }
 
-        private async Task LogRequestDetailsAsync(CancellationToken token)
+        private async Task LogIterationDetailsAsync(CancellationToken token)
         {
+            if (!_logger.IsEnabled(LPSLoggingLevel.Verbose))
+                return;
             var logEntry = new System.Text.StringBuilder();
 
             logEntry.AppendLine("Run Details");
             logEntry.AppendLine($"Id: {this.Id}");
+            logEntry.AppendLine($"Iteration Name: {this.Name}");
             logEntry.AppendLine($"Iteration Mode: {this.Mode}");
             logEntry.AppendLine($"Request Count: {this.RequestCount}");
             logEntry.AppendLine($"Duration: {this.Duration}");
             logEntry.AppendLine($"Batch Size: {this.BatchSize}");
             logEntry.AppendLine($"Cool Down Time: {this.CoolDownTime}");
-            logEntry.AppendLine($"Http Method: {this.HttpRequest.HttpMethod.ToUpper()}");
-            logEntry.AppendLine($"Http Version: {this.HttpRequest.HttpVersion}");
-            logEntry.AppendLine($"URL: {this.HttpRequest.Url.Url}");
-
-            if (!string.IsNullOrEmpty(this.HttpRequest.Payload?.RawValue) &&
-                (this.HttpRequest.HttpMethod.Equals("PUT", StringComparison.OrdinalIgnoreCase) ||
-                 this.HttpRequest.HttpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) ||
-                 this.HttpRequest.HttpMethod.Equals("PATCH", StringComparison.OrdinalIgnoreCase)))
-            {
-                logEntry.AppendLine("...Begin Request Body...");
-                logEntry.AppendLine(this.HttpRequest.Payload?.RawValue);
-                logEntry.AppendLine("...End Request Body...");
-            }
-            else
-            {
-                logEntry.AppendLine("...Empty Payload...");
-            }
-
-            if (this.HttpRequest.HttpHeaders != null && this.HttpRequest.HttpHeaders.Count > 0)
-            {
-                logEntry.AppendLine("...Begin Request Headers...");
-                foreach (var header in this.HttpRequest.HttpHeaders)
-                {
-                    logEntry.AppendLine($"{header.Key}: {header.Value}");
-                }
-                logEntry.AppendLine("...End Request Headers...");
-            }
-            else
-            {
-                logEntry.AppendLine("...No Headers Were Provided...");
-            }
+            logEntry.AppendLine($"Pages: {this.HttpRequests.Count}");
 
             await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, logEntry.ToString(), LPSLoggingLevel.Verbose, token);
         }
@@ -182,7 +155,7 @@ namespace LPS.Domain
                     return;
                 }
 
-                await LogRequestDetailsAsync(token);
+                await LogIterationDetailsAsync(token);
 
                 if (IsRequestSequence)
                 {

@@ -1122,6 +1122,7 @@ namespace LPS.UI.Core.LPSCommandLine
                 AddCaseInsensitiveAliases(AllowHostOverrideOption, "--allowhostoverride");
                 AddCaseInsensitiveAliases(ServerTimeHeaderOption, "--servertimeheader");
                 AddCaseInsensitiveAliases(ServerTimeFormatOption, "--servertimeformat");
+                AddCaseInsensitiveAliases(LogRequestBodyOption, "--logrequestbody");
 
                 // Helpful completions
                 HeaderValidationModeOption.AddCompletions("Strict", "Lenient", "RawPassthrough");
@@ -1167,6 +1168,10 @@ namespace LPS.UI.Core.LPSCommandLine
 
             public static Option<ServerTimeFormat?> ServerTimeFormatOption { get; } =
                 new Option<ServerTimeFormat?>("--servertimeformat", "Format of the server time header value: Auto | Milliseconds | Seconds | ServerTiming")
+                { IsRequired = false };
+
+            public static Option<bool?> LogRequestBodyOption { get; } =
+                new Option<bool?>("--logrequestbody", "Log up to 16 KiB of each serialized request body at Verbose level (may contain sensitive data)")
                 { IsRequired = false };
 
         }

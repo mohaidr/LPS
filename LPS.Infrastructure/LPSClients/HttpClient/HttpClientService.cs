@@ -26,17 +26,19 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.RegularExpressions;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using YamlDotNet.Core.Tokens;
 
 namespace LPS.Infrastructure.LPSClients
 {
-    public class HttpClientService : IClientService<HttpRequest, HttpResponse>, IDisposable
+    public class HttpClientService : IRequestAttemptClientService<HttpRequest, HttpResponse>, IDisposable
     {
         readonly HttpClient httpClient;
         private readonly bool _ownsHttpClient;
@@ -59,6 +61,8 @@ namespace LPS.Infrastructure.LPSClients
         private static readonly AsyncKeyedLocker<string> _variablelocker = new();
         readonly string? _serverTimeHeader;
         readonly ServerTimeFormat _serverTimeFormat;
+        readonly bool _logRequestBody;
+        private const int MaximumLoggedBodyBytes = 16 * 1024;
 
         public HttpClientService(IClientConfiguration<HttpRequest> config,
             ILogger logger, IRuntimeOperationIdProvider runtimeOperationIdProvider,
@@ -180,6 +184,7 @@ namespace LPS.Infrastructure.LPSClients
             var httpConfig = (ILPSHttpClientConfiguration<HttpRequest>)config;
             _serverTimeHeader = httpConfig.ServerTimeHeader;
             _serverTimeFormat = httpConfig.ServerTimeFormat;
+            _logRequestBody = httpConfig.LogRequestBody;
             GuidId = Guid.NewGuid().ToString();
             lock (_lock)
             {
@@ -188,18 +193,24 @@ namespace LPS.Infrastructure.LPSClients
         }
 
         public Task<HttpResponse> SendAsync(HttpRequest httpRequestEntity, CancellationToken token = default)
-            => SendCoreAsync(httpRequestEntity, null, null, token);
+            => SendAsync(httpRequestEntity, 1, token);
+
+        public Task<HttpResponse> SendAsync(HttpRequest request, int attempt, CancellationToken token = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(attempt);
+            return SendCoreAsync(request, null, null, attempt, token);
+        }
 
         public async Task<HttpResponsePreview> SendPreviewAsync(HttpRequest request, int maximumBodyBytes,
             CancellationToken token = default, HttpClient? transport = null)
         {
             using var preview = new ResponseBodyPreview(maximumBodyBytes);
-            var response = await SendCoreAsync(request, preview, transport, token);
-            return new(response, preview.HttpVersion, preview.Headers, preview.ToArray(), preview.Truncated);
+            var response = await SendCoreAsync(request, preview, transport, 1, token);
+            return new(response, preview.HttpVersion, preview.Headers, preview.ToArray(), preview.Truncated, preview.Request);
         }
 
         private async Task<HttpResponse> SendCoreAsync(HttpRequest httpRequestEntity, ResponseBodyPreview? preview,
-            HttpClient? transport, CancellationToken token)
+            HttpClient? transport, int attempt, CancellationToken token)
         {
             ArgumentNullException.ThrowIfNull(httpRequestEntity);
             var client = transport ?? httpClient;
@@ -214,6 +225,10 @@ namespace LPS.Infrastructure.LPSClients
             HttpRequestMessage httpRequestMessage = null;
             X509Certificate2? clientCertificate = null;
             HostKey? hostKey = null;
+            RequestPreviewContent? requestPreview = null;
+            var logRequestDetails = _logger.IsEnabled(LPSLoggingLevel.Verbose);
+            var requestDetailsLogged = false;
+            ResolvedRequestLog? requestLog = null;
             try
             {
                 using var timeoutCts = new CancellationTokenSource();
@@ -228,6 +243,11 @@ namespace LPS.Infrastructure.LPSClients
                         hostKey = resolvedHostKey;
                         if (preview == null && _metricsService != null && _hostMetricsService != null && httpRequestMessage.Content != null)
                             httpRequestMessage.Content = WrapWithProgressContentAsync(httpRequestEntity, httpRequestMessage.Content, httpRequestMessage, resolvedHostKey, linkedCts.Token);
+                        if (httpRequestMessage.Content != null && (preview != null || (_logRequestBody && logRequestDetails)))
+                        {
+                            requestPreview = new RequestPreviewContent(httpRequestMessage.Content, preview?.MaximumBytes ?? MaximumLoggedBodyBytes);
+                            httpRequestMessage.Content = requestPreview;
+                        }
                         #endregion
 
                         #region Set Client Certificate
@@ -254,9 +274,28 @@ namespace LPS.Infrastructure.LPSClients
                             linkedCts.Token) : new ConnectionTiming(0, 0, 0, false, true);
 
                         //Start the http Request
+                        if (logRequestDetails)
+                            requestLog = BuildResolvedRequestLog(httpRequestEntity, httpRequestMessage, attempt);
                         timeToHeadersWatch.Start();
                         using var responseMessage = await client.SendAsync(httpRequestMessage, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
                         timeToHeadersWatch.Stop();
+                        if (requestLog != null)
+                        {
+                            requestDetailsLogged = true;
+                            await LogResolvedRequestAsync(requestLog, requestPreview, token);
+                        }
+                        if (preview != null)
+                        {
+                            var headers = httpRequestMessage.Headers.ToDictionary(header => header.Key,
+                                header => header.Value.ToArray(), StringComparer.OrdinalIgnoreCase);
+                            if (httpRequestMessage.Content != null)
+                                foreach (var header in httpRequestMessage.Content.Headers)
+                                    headers[header.Key] = header.Value.ToArray();
+                            preview.Request = new HttpRequestPreview(httpRequestMessage.Method.Method,
+                                httpRequestMessage.RequestUri!.AbsoluteUri, responseMessage.Version, headers,
+                                requestPreview?.ToArray() ?? Array.Empty<byte>(), requestPreview?.Truncated ?? false,
+                                requestPreview?.TotalBodyBytes ?? 0);
+                        }
 
                         // Extract connection timing: use OPTIONS timing if available, otherwise extract from actual request
                         var requestTiming = _connectionInitService.ExtractTimingFromRequest(httpRequestMessage);
@@ -450,12 +489,15 @@ namespace LPS.Infrastructure.LPSClients
                             await _metricsService.TryDecreaseConnectionsCountAsync(httpRequestEntity.Id, linkedCts.Token);
                             await _hostMetricsService.DecreaseConnectionsCountAsync(resolvedHostKey, linkedCts.Token);
                         }
-                        await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Client: {SessionId} - Request ID: {httpRequestEntity.Id} {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\\n\\tTotal Time: {responseCommand?.TotalTime.TotalMilliseconds} MS\\n\\tTTFB: {timeToHeadersWatch.Elapsed.TotalMilliseconds} MS\\n\\tWaiting: {waitingTime} MS\\n\\tDNS Resolution: {dnsResolutionTime} MS\\n\\tTCP Handshake: {tcpHandshakeTime} MS\\n\\tTLS Handshake: {tlsHandshakeTime} MS\\n\\tSending: {uploadTime} MS\\n\\tStatus Code: {(int)responseMessage?.StatusCode} Reason: {responseMessage?.ReasonPhrase}\\n\\tResponse Body: {responseCommand?.LocationToResponse}\\n\\tResponse Headers: {responseMessage?.Headers}{responseMessage?.Content?.Headers}", LPSLoggingLevel.Verbose, token);
+                        await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"{RequestLogContext(httpRequestEntity, attempt)} - Response received: {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\n\tTotal Time: {responseCommand?.TotalTime.TotalMilliseconds} MS\n\tTTFB: {timeToHeadersWatch.Elapsed.TotalMilliseconds} MS\n\tWaiting: {waitingTime} MS\n\tDNS Resolution: {dnsResolutionTime} MS\n\tTCP Handshake: {tcpHandshakeTime} MS\n\tTLS Handshake: {tlsHandshakeTime} MS\n\tSending: {uploadTime} MS\n\tStatus Code: {(int)responseMessage?.StatusCode} Reason: {responseMessage?.ReasonPhrase}\n\tSaved Response File: {responseCommand?.LocationToResponse}\n\tResponse Headers: {responseMessage?.Headers}{responseMessage?.Content?.Headers}", LPSLoggingLevel.Verbose, token);
                     }
                 }
             }
             catch (Exception ex)
             {
+                if (logRequestDetails && !requestDetailsLogged && httpRequestMessage != null)
+                    await LogResolvedRequestAsync(requestLog ?? BuildResolvedRequestLog(httpRequestEntity, httpRequestMessage, attempt),
+                        requestPreview, CancellationToken.None);
                 if (preview == null && _metricsService != null && _hostMetricsService != null)
                 {
                     //Decrease Connections On Failure
@@ -511,11 +553,13 @@ namespace LPS.Infrastructure.LPSClients
                     await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Client: {SessionId} - Request ID: {httpRequestEntity.Id} {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\n\t  The request (ID: {httpRequestEntity.Id}) failed with the following exception  {(ex.InnerException != null ? ex.InnerException.Message : string.Empty)} \n\t  {ex.Message} \n  {ex.StackTrace}", LPSLoggingLevel.Critical, token);
                 }
 
-                await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Client: {SessionId} - Request ID: {httpRequestEntity.Id} {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\n\t The request failed with the following exception  {(ex.InnerException != null ? ex.InnerException.Message : string.Empty)} \n\t  {ex.Message} \n  {ex.StackTrace}", LPSLoggingLevel.Error, token);
+                await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"{RequestLogContext(httpRequestEntity, attempt)} - {httpRequestMessage?.Method} {httpRequestMessage?.RequestUri} Http/{httpRequestMessage?.Version}\n\t The request failed with the following exception  {(ex.InnerException != null ? ex.InnerException.Message : string.Empty)} \n\t  {ex.Message} \n  {ex.StackTrace}", LPSLoggingLevel.Error, token);
                 throw;
             }
             finally
             {
+                if (requestPreview != null && !ReferenceEquals(httpRequestMessage?.Content, requestPreview))
+                    requestPreview.Dispose();
                 httpRequestMessage?.Dispose();
                 clientCertificate?.Dispose();
             }
@@ -526,6 +570,63 @@ namespace LPS.Infrastructure.LPSClients
         {
             if (_ownsHttpClient)
                 httpClient.Dispose();
+        }
+
+        private string RequestLogContext(HttpRequest request, int attempt) =>
+            $"Client: {SessionId} - Request ID: {request.Id} - Request: '{request.Name}' - Attempt: {attempt}";
+
+        private sealed record ResolvedRequestLog(string Details, bool HasBody, string? MediaType, string? Charset);
+
+        private ResolvedRequestLog BuildResolvedRequestLog(HttpRequest request, HttpRequestMessage message, int attempt)
+        {
+            var log = new StringBuilder();
+            log.AppendLine($"{RequestLogContext(request, attempt)} - Resolved request details");
+            log.AppendLine($"Method: {message.Method}");
+            log.AppendLine($"URL: {message.RequestUri}");
+            log.AppendLine($"HTTP version requested: {message.Version}");
+            log.AppendLine("Request Headers (HTTP client; transport-managed headers may be omitted):");
+            AppendHeaders(message.Headers);
+            if (message.Content != null)
+                AppendHeaders(message.Content.Headers);
+            return new(log.ToString(), message.Content != null,
+                message.Content?.Headers.ContentType?.MediaType, message.Content?.Headers.ContentType?.CharSet);
+
+            void AppendHeaders(HttpHeaders headers)
+            {
+                foreach (var header in headers)
+                {
+                    var sensitive = header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ||
+                        header.Key.Equals("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) ||
+                        header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+                        header.Key.Equals("X-Api-Key", StringComparison.OrdinalIgnoreCase);
+                    log.AppendLine($"{header.Key}: {(sensitive ? "[redacted]" : string.Join(", ", header.Value))}");
+                }
+            }
+        }
+
+        private Task LogResolvedRequestAsync(ResolvedRequestLog request, RequestPreviewContent? body, CancellationToken token)
+        {
+            var log = new StringBuilder(request.Details);
+            if (!request.HasBody)
+                log.AppendLine("Request Body: (empty)");
+            else if (!_logRequestBody)
+                log.AppendLine("Request Body: (not logged; enable HttpClient.LogRequestBody for diagnostics)");
+            else if (body != null)
+            {
+                var bytes = body.ToArray();
+                var charset = request.Charset?.Trim('"');
+                var text = (charset == null || charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase) ||
+                    charset.Equals("utf8", StringComparison.OrdinalIgnoreCase)) &&
+                    (request.MediaType == null || request.MediaType.StartsWith("text/", StringComparison.OrdinalIgnoreCase) ||
+                    request.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase) ||
+                    request.MediaType.Contains("xml", StringComparison.OrdinalIgnoreCase) ||
+                    request.MediaType is "application/javascript" or "application/x-www-form-urlencoded");
+                log.AppendLine($"Request Body ({(text ? "UTF-8 text" : "Base64")}): {body.TotalBodyBytes} serialized bytes; {bytes.Length} bytes captured{(body.Truncated ? " (truncated)" : "")}");
+                log.AppendLine(text ? Encoding.UTF8.GetString(bytes) : Convert.ToBase64String(bytes));
+            }
+            else
+                log.AppendLine("Request Body: (not serialized)");
+            return _logger.LogAsync(_runtimeOperationIdProvider.OperationId, log.ToString(), LPSLoggingLevel.Verbose, token);
         }
 
         private HttpContent WrapWithProgressContentAsync(HttpRequest request, HttpContent content, HttpRequestMessage httpRequestMessage, HostKey hostKey, CancellationToken token)

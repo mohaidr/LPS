@@ -18,6 +18,7 @@ namespace LPS.UI.Common.Options
         public int? MaxConnectionsPerServer { get; set; }
         public HeaderValidationMode? HeaderValidationMode { get; set; }
         public bool? AllowHostOverride { get; set; }
+        public bool? LogRequestBody { get; set; }
         
         /// <summary>
         /// The response header name to read server processing time from.

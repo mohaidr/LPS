@@ -91,6 +91,7 @@ namespace LPS.Infrastructure.VariableServices.VariableHolders
         {
             try
             {
+                token.ThrowIfCancellationRequested();
                 jsonPath = NormalizeBracketNumericExpressions(jsonPath);
                 var json = _parsedJson ??= JToken.Parse(Value);
 
@@ -104,7 +105,7 @@ namespace LPS.Infrastructure.VariableServices.VariableHolders
 
                 return tokenResult;
             }
-            catch (Exception ex)
+            catch (Newtonsoft.Json.JsonException ex)
             {
                 await _logger.LogAsync(_runtimeOperationIdProvider.OperationId, $"Failed to extract JSON value using path '{jsonPath}'.\n{ex}", LPSLoggingLevel.Error, token);
                 return string.Empty;

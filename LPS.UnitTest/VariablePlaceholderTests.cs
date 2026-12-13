@@ -6,6 +6,8 @@ using Moq;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
+using LPS.Infrastructure.VariableServices.VariableHolders;
+using LPS.Domain.Domain.Common.Enums;
 
 namespace LPS.UnitTest
 {
@@ -30,6 +32,36 @@ namespace LPS.UnitTest
                 _mockProcessor.Object,
                 _mockOperationIdProvider.Object,
                 _mockLogger.Object);
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("not-json")]
+        public async Task CapturedJson_InvalidBodyReturnsEmptyAndLogsError(string body)
+        {
+            var holder = Assert.IsAssignableFrom<IStringVariableHolder>(await new StringVariableHolder.VMaintainer(
+                _resolver, _mockLogger.Object, _mockOperationIdProvider.Object)
+                .WithType(VariableType.JsonString).WithRawValue(body).UpdateAsync(_cancellationToken));
+
+            Assert.Equal("", await holder.GetValueAsync(".id", SessionId, _cancellationToken));
+            _mockLogger.Verify(logger => logger.LogAsync("test-op-id",
+                It.Is<string>(message => message.Contains("Failed to extract JSON value")),
+                LPSLoggingLevel.Error, _cancellationToken), Times.Once);
+        }
+
+        [Fact]
+        public async Task CapturedJson_MissingPathReturnsEmptyButValidValuesStillResolve()
+        {
+            var holder = Assert.IsAssignableFrom<IStringVariableHolder>(await new StringVariableHolder.VMaintainer(
+                _resolver, _mockLogger.Object, _mockOperationIdProvider.Object)
+                .WithType(VariableType.JsonString).WithRawValue("{\"id\":1,\"name\":\"\"}").UpdateAsync(_cancellationToken));
+
+            Assert.Equal("1", await holder.GetValueAsync(".id", SessionId, _cancellationToken));
+            Assert.Equal("", await holder.GetValueAsync(".name", SessionId, _cancellationToken));
+            Assert.Equal("", await holder.GetValueAsync(".missing", SessionId, _cancellationToken));
+            _mockLogger.Verify(logger => logger.LogAsync("test-op-id",
+                It.Is<string>(message => message.Contains("JSON path '.missing' not found")),
+                LPSLoggingLevel.Error, _cancellationToken), Times.Once);
         }
 
         // ==================== NESTED RESOLUTION CASES ====================

@@ -1,15 +1,23 @@
+using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace LPS.Infrastructure.Monitoring
 {
     /// <summary>
-    /// Interface for fetching metric values from the gRPC metrics service.
+    /// Interface for fetching current metric values and response counts.
     /// Provides a unified way to retrieve current metric values for evaluation in
     /// failure rules, termination rules, and success rules.
     /// </summary>
     public interface IMetricFetcher
     {
+        /// <summary>
+        /// Reads current local response counts, or queries the master when no local aggregator exists.
+        /// </summary>
+        Task<IReadOnlyCollection<(string HttpStatusCode, long Count)>> GetResponseSummariesAsync(
+            Guid iterationId, string fqdn, CancellationToken token);
+
         /// <summary>
         /// Gets the current value of a metric by name.
         /// </summary>

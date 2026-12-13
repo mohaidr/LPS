@@ -345,6 +345,22 @@ namespace LPS.Infrastructure.Monitoring.Metrics
         private Task PushMetricAsync(DurationMetricSnapshot snapshot, CancellationToken token) =>
             PublishAsync(snapshot, _metricsVariableService, _roundName, MetricName, token);
 
+        public async Task FlushAsync(CancellationToken token)
+        {
+            if (_disposed) return;
+            DurationMetricSnapshot snapshot;
+            await _semaphore.WaitAsync(token);
+            try
+            {
+                snapshot = _snapshot.CreateCopy();
+            }
+            finally
+            {
+                _semaphore.Release();
+            }
+            await PushMetricAsync(snapshot, token);
+        }
+
         public void Dispose()
         {
             if (_disposed) return;

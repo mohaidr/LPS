@@ -10,6 +10,7 @@ using System.Collections.Concurrent;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using LPS.Domain.Common.Interfaces;
 
 namespace LPS.Infrastructure.Monitoring.Status
 {
@@ -21,6 +22,8 @@ namespace LPS.Infrastructure.Monitoring.Status
         private readonly CancellationTokenSource _globalCts;
         private readonly ICommandStatusMonitor<HttpIteration> _commandStatusMonitor;
         private readonly ILiveMetricDataStore _metricDataStore;
+        private readonly ILogger _logger;
+        private readonly IMetricsService _metricsService;
 
         // Cache only terminal statuses: Skipped, Failed, Success, Terminated
         private static readonly ConcurrentDictionary<Guid, EntityExecutionStatus> _terminalStatusCache = new();
@@ -30,13 +33,17 @@ namespace LPS.Infrastructure.Monitoring.Status
             IIterationFailureEvaluator iterationFailureEvaluator,
             ICommandStatusMonitor<HttpIteration> commandStatusMonitor,
             ILiveMetricDataStore metricDataStore,
-            CancellationTokenSource globalCts)
+            CancellationTokenSource globalCts,
+            ILogger logger,
+            IMetricsService metricsService)
         {
             _terminationChecker = terminationChecker;
             _iterationFailureEvaluator = iterationFailureEvaluator;
             _commandStatusMonitor = commandStatusMonitor;
             _metricDataStore = metricDataStore;
             _globalCts = globalCts;
+            _logger = logger;
+            _metricsService = metricsService ?? throw new ArgumentNullException(nameof(metricsService));
         }
 
         public async ValueTask<EntityExecutionStatus> GetTerminalStatusAsync(HttpIteration httpIteration, CancellationToken token = default)
@@ -53,7 +60,7 @@ namespace LPS.Infrastructure.Monitoring.Status
             var commandsStatuses = await _commandStatusMonitor.QueryAsync(httpIteration);
             var anyOngoing = commandsStatuses.Any(status => status == CommandExecutionStatus.Ongoing);
             var anyScheduled = commandsStatuses.Any(status => status == CommandExecutionStatus.Scheduled);
-            var allCompleted = !anyOngoing && !anyScheduled;
+            var allTerminal = !anyOngoing && !anyScheduled;
 
 
 
@@ -84,11 +91,29 @@ namespace LPS.Infrastructure.Monitoring.Status
             if (_globalCts.IsCancellationRequested)
                 return CacheAndReturn(httpIteration, EntityExecutionStatus.Cancelled);
 
-            // 4) All commands completed - NOW evaluate failure rules
-            // Explicit check ensures this block only runs when all commands are done,
+            // 4) All commands are terminal - finalize metrics before evaluating and caching terminal status.
+            // Explicit check ensures this block only runs when all commands are terminal,
             // regardless of code ordering above
-            if (allCompleted && await _iterationFailureEvaluator.EvaluateFailureAsync(httpIteration, token))
-                return CacheAndReturn(httpIteration, EntityExecutionStatus.Failed);
+            if (allTerminal)
+            {
+                try
+                {
+                    await _metricsService.FinalizeIterationMetricsAsync(httpIteration.Id, token);
+                    if (commandsStatuses.Any(status => status == CommandExecutionStatus.Failed) ||
+                        await _iterationFailureEvaluator.EvaluateFailureAsync(httpIteration, token))
+                        return CacheAndReturn(httpIteration, EntityExecutionStatus.Failed);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    await _logger.LogAsync($"Final metrics or failure evaluation for iteration '{httpIteration.Name}' failed: {exception}",
+                        LPSLoggingLevel.Error, token);
+                    return CacheAndReturn(httpIteration, EntityExecutionStatus.Failed);
+                }
+            }
 
             // Skipped (all skipped) -> terminal
             if (commandsStatuses.Count != 0 && commandsStatuses.All(status => status == CommandExecutionStatus.Skipped))
@@ -99,7 +124,7 @@ namespace LPS.Infrastructure.Monitoring.Status
             // the iteration has fully completed, surface as terminal Skipped.
             // While still running, skipped requests are visible only as a cumulative metric
             // on the dashboard - the iteration itself remains Ongoing.
-            if (allCompleted && _metricDataStore.TryGetLatest(httpIteration.Id, LPSMetricType.Throughput, out ThroughputMetricSnapshot throughputSnapshot))
+            if (allTerminal && _metricDataStore.TryGetLatest(httpIteration.Id, LPSMetricType.Throughput, out ThroughputMetricSnapshot throughputSnapshot))
             {
                 var sent = throughputSnapshot.RequestsCount;
                 var skipped = throughputSnapshot.SkippedRequestsCount;
@@ -109,8 +134,8 @@ namespace LPS.Infrastructure.Monitoring.Status
                     return CacheAndReturn(httpIteration, EntityExecutionStatus.Skipped);
             }
 
-            // Success -> terminal (only if all completed)
-            if (allCompleted)
+            // Success -> terminal (only if all commands are terminal)
+            if (allTerminal)
                 return CacheAndReturn(httpIteration, EntityExecutionStatus.Success);
 
 
@@ -134,7 +159,7 @@ namespace LPS.Infrastructure.Monitoring.Status
             if (TryGetCachedTerminal(httpIteration, out var cached))
                 return cached == EntityExecutionStatus.Failed;
 
-            return await _iterationFailureEvaluator.EvaluateFailureAsync(httpIteration, token);
+            return await GetTerminalStatusAsync(httpIteration, token) == EntityExecutionStatus.Failed;
         }
 
         public bool IsCancelled(HttpIteration httpIteration)
