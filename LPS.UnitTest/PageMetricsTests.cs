@@ -971,12 +971,91 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         Assert.DoesNotContain(lines, line => line.StartsWith("iteration_final_status,"));
     }
 
-    private static HttpClientService CreateClient(Fixture fixture, HttpClient transport)
+    [Theory]
+    [InlineData("Server-Timing", ServerTimeFormat.ServerTiming, "Server-Timing", new string[] { "total;dur=80, db;dur=12, cache;dur=3, app;dur=20" }, 80, 12, 3, 20)]
+    [InlineData("Server-Timing", ServerTimeFormat.ServerTiming, "Server-Timing", new string[] { "db;dur=12", "cache;dur=3", "app;dur=20" }, 35, 12, 3, 20)]
+    [InlineData("server-timing", ServerTimeFormat.ServerTiming, "Server-Timing", new string[] { "DATABASE;dur=7, redis;dur=3, application;dur=11" }, 21, 7, 3, 11)]
+    [InlineData("Server-Timing", ServerTimeFormat.Auto, "Server-Timing", new string[] { "total;dur=80, db;dur=12, cache;dur=3, app;dur=20" }, 80, 12, 3, 20)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Milliseconds, "X-Response-Time", new string[] { "125.5" }, 125.5, 0, 0, 0)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Seconds, "X-Response-Time", new string[] { "0.1255" }, 125.5, 0, 0, 0)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Auto, "X-Response-Time", new string[] { "125.5ms" }, 125.5, 0, 0, 0)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Auto, "X-Response-Time", new string[] { "0.1255s" }, 125.5, 0, 0, 0)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Auto, "X-Response-Time", new string[] { "125.5" }, 125.5, 0, 0, 0)]
+    [InlineData(null, ServerTimeFormat.Auto, "Server-Timing", new string[] { "total;dur=80" }, 0, 0, 0, 0)]
+    [InlineData("Server-Timing", ServerTimeFormat.Auto, "X-Response-Time", new string[] { "80" }, 0, 0, 0, 0)]
+    [InlineData("Server-Timing", ServerTimeFormat.Auto, "Server-Timing", new string[] { }, 0, 0, 0, 0)]
+    [InlineData("Server-Timing", ServerTimeFormat.Auto, "Server-Timing", new string[] { "not a duration" }, 0, 0, 0, 0)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Auto, "X-Response-Time", new string[] { "0" }, 0, 0, 0, 0)]
+    [InlineData("X-Response-Time", ServerTimeFormat.Auto, "X-Response-Time", new string[] { "-10" }, 0, 0, 0, 0)]
+    [InlineData("Server-Timing", ServerTimeFormat.ServerTiming, "Server-Timing", new string[] { "total;dur=80, db;dur=12, cache;dur=3, app;dur=20" }, 80, 12, 3, 20, HttpStatusCode.InternalServerError)]
+    public async Task HttpClientServerTiming_RecordsConfiguredHeaderForIterationPagesAndHost(
+        string? configuredHeader, ServerTimeFormat format, string returnedHeader, string[] headerValues,
+        double total, double database, double cache, double application, HttpStatusCode statusCode = HttpStatusCode.OK)
+    {
+        using var fixture = new Fixture();
+        using var handler = new SuccessfulResponseHandler(returnedHeader, headerValues, statusCode);
+        using var transport = new HttpClient(handler);
+        using var client = CreateClient(fixture, transport, configuredHeader, format);
+        for (var repetition = 0; repetition < 2; repetition++)
+            foreach (var request in fixture.Iteration.HttpRequests)
+                Assert.Equal(statusCode, (await client.SendAsync(request)).StatusCode);
+        await fixture.ReconcileAsync();
+
+        var parent = fixture.Parent.OfType<DurationMetricAggregator>().Single().GetCumulativeData()!;
+        var pages = fixture.Factory.GetPages(fixture.Iteration.Id).Select(page => page.GetCumulativeSnapshot()).ToArray();
+        var host = fixture.HostFactory.GetOrCreate(new Uri("https://example.com"))
+            .GetCumulativeSnapshot(new HostFailureCounts(statusCode == HttpStatusCode.OK ? 4 : 0,
+                statusCode == HttpStatusCode.OK ? 0 : 4));
+        Assert.Equal(4, handler.RequestsCount);
+        var scopes = new[] { (parent, 4), (pages[0].Duration!, 2), (pages[1].Duration!, 2), (host.Duration, 4) };
+        foreach (var (duration, attempts) in scopes)
+        {
+            var expectedMetrics = new[]
+            {
+                (duration.ServerTime, total), (duration.ServerTimeDB, database),
+                (duration.ServerTimeCache, cache), (duration.ServerTimeApp, application)
+            };
+            foreach (var (metric, expected) in expectedMetrics)
+            {
+                Assert.Equal(expected, metric?.Average ?? 0, precision: 6);
+                Assert.Equal(expected * attempts, metric?.Sum ?? 0, precision: 6);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task HttpClientTransportFailure_DoesNotInventServerTimingOrTimeToFirstByte()
+    {
+        using var fixture = new Fixture();
+        using var transport = new HttpClient(new FailingResponseHandler());
+        using var client = CreateClient(fixture, transport, "Server-Timing", ServerTimeFormat.ServerTiming);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.SendAsync(fixture.Iteration.HttpRequests[0]));
+        await fixture.ReconcileAsync();
+
+        var parent = fixture.Parent.OfType<DurationMetricAggregator>().Single().GetCumulativeData()!;
+        var page = fixture.Factory.GetPages(fixture.Iteration.Id).First().GetCumulativeSnapshot();
+        var host = fixture.HostFactory.GetOrCreate(new Uri("https://example.com"))
+            .GetCumulativeSnapshot(new HostFailureCounts(0, 1));
+        foreach (var duration in new[] { parent, page.Duration!, host.Duration })
+        {
+            Assert.NotNull(duration.TotalTime);
+            Assert.Equal(0, duration.TimeToFirstByte?.Sum ?? 0);
+            Assert.Equal(0, duration.ServerTime?.Sum ?? 0);
+            Assert.Equal(0, duration.ServerTimeDB?.Sum ?? 0);
+            Assert.Equal(0, duration.ServerTimeCache?.Sum ?? 0);
+            Assert.Equal(0, duration.ServerTimeApp?.Sum ?? 0);
+        }
+    }
+
+    private static HttpClientService CreateClient(Fixture fixture, HttpClient transport,
+        string? serverTimeHeader = null, ServerTimeFormat serverTimeFormat = ServerTimeFormat.Auto)
     {
         var config = Mock.Of<ILPSHttpClientConfiguration<HttpRequest>>(value =>
             value.PooledConnectionLifetime == TimeSpan.FromMinutes(1) &&
             value.PooledConnectionIdleTimeout == TimeSpan.FromMinutes(1) &&
-            value.MaxConnectionsPerServer == 10 && value.Timeout == TimeSpan.FromSeconds(10));
+            value.MaxConnectionsPerServer == 10 && value.Timeout == TimeSpan.FromSeconds(10) &&
+            value.ServerTimeHeader == serverTimeHeader && value.ServerTimeFormat == serverTimeFormat);
         var messages = new Mock<IMessageService>();
         messages.Setup(value => value.BuildAsync(It.IsAny<HttpRequest>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((HttpRequest request, string _, CancellationToken _) =>
@@ -1002,7 +1081,8 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         return client;
     }
 
-    private sealed class SuccessfulResponseHandler : HttpMessageHandler
+    private sealed class SuccessfulResponseHandler(string headerName = "Server-Timing",
+        string[]? headerValues = null, HttpStatusCode statusCode = HttpStatusCode.OK) : HttpMessageHandler
     {
         public int RequestsCount { get; private set; }
 
@@ -1010,8 +1090,19 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         {
             if (request.Method != HttpMethod.Options) RequestsCount++;
             request.Options.Set(new HttpRequestOptionsKey<double>("TcpHandshakeTime"), 3);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("ok") });
+            var response = new HttpResponseMessage(statusCode) { Content = new StringContent("ok") };
+            if (headerValues is { Length: > 0 })
+                Assert.True(response.Headers.TryAddWithoutValidation(headerName, headerValues));
+            return Task.FromResult(response);
         }
+    }
+
+    private sealed class FailingResponseHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            => request.Method == HttpMethod.Options
+                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))
+                : Task.FromException<HttpResponseMessage>(new HttpRequestException("Connection failed before response headers"));
     }
 
     private sealed class Fixture : IDisposable
