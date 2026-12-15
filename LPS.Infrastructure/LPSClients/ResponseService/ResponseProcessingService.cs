@@ -47,7 +47,7 @@ namespace LPS.Infrastructure.LPSClients.ResponseService
             string sessionId,
             HostKey hostKey,
             CancellationToken token,
-            ResponseBodyPreview? preview = null)
+            BoundedBodyBuffer? preview = null)
         {
             Stopwatch streamStopwatch = Stopwatch.StartNew();
             Stopwatch downStreamWatch = Stopwatch.StartNew();

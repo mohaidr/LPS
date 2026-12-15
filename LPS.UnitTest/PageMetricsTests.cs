@@ -1062,8 +1062,8 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
                 (new HttpRequestMessage(new HttpMethod(request.HttpMethod), request.Url.Url), 0L));
         var processing = new Mock<IResponseProcessingService>();
         processing.Setup(value => value.ProcessResponseAsync(It.IsAny<HttpResponseMessage>(), It.IsAny<HttpRequest>(),
-                It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<HostKey>(), It.IsAny<CancellationToken>(), It.IsAny<ResponseBodyPreview>()))
-            .ReturnsAsync((HttpResponseMessage response, HttpRequest request, bool _, string _, HostKey _, CancellationToken _, ResponseBodyPreview _) =>
+                It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<HostKey>(), It.IsAny<CancellationToken>(), It.IsAny<BoundedBodyBuffer>()))
+            .ReturnsAsync((HttpResponseMessage response, HttpRequest request, bool _, string _, HostKey _, CancellationToken _, BoundedBodyBuffer _) =>
                 (new HttpResponse.SetupCommand
                 {
                     HttpRequestId = request.Id, StatusCode = response.StatusCode,

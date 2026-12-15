@@ -44,7 +44,7 @@ public sealed class HttpPreviewClientService : IHttpPreviewClientService
     public async Task<HttpResponsePreview> SendAsync(HttpRequest request, int maximumBodyBytes,
         CancellationToken token = default, HttpClient? transport = null)
     {
-        using var body = new ResponseBodyPreview(maximumBodyBytes);
+        using var body = new BoundedBodyBuffer(maximumBodyBytes);
         var diagnostics = new HttpRequestDiagnostics(request, SessionId, 1, _logger, _operation, _logBody, maximumBodyBytes);
         var response = await _execution.SendAsync(request, transport ?? _client, diagnostics, token, capture: body);
         return new(response, body.HttpVersion, body.Headers, body.ToArray(), body.Truncated, diagnostics.RequestPreview);

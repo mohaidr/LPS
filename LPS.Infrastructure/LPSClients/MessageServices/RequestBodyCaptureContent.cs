@@ -8,16 +8,20 @@ using LPS.Infrastructure.LPSClients.ResponseService;
 
 namespace LPS.Infrastructure.LPSClients.MessageServices;
 
-internal sealed class RequestPreviewContent : HttpContent
+/// <summary>
+/// Forwards the original request body while retaining a bounded prefix for logs or sent-request previews.
+/// The copy limit does not truncate the outgoing body. Disposing this content also disposes the original.
+/// </summary>
+internal sealed class RequestBodyCaptureContent : HttpContent
 {
     private readonly HttpContent _original;
-    private readonly ResponseBodyPreview _body;
+    private readonly BoundedBodyBuffer _body;
     private bool _serialized;
 
-    public RequestPreviewContent(HttpContent original, int maximumBytes)
+    public RequestBodyCaptureContent(HttpContent original, int maximumBytes)
     {
         _original = original;
-        _body = new ResponseBodyPreview(maximumBytes);
+        _body = new BoundedBodyBuffer(maximumBytes);
         foreach (var header in original.Headers)
             Headers.TryAddWithoutValidation(header.Key, header.Value);
     }
@@ -38,7 +42,7 @@ internal sealed class RequestPreviewContent : HttpContent
             return;
         }
         _serialized = true;
-        using var target = new PreviewWriteStream(stream, this);
+        using var target = new BodyCaptureWriteStream(stream, this);
         await _original.CopyToAsync(target, context, token);
     }
 
@@ -65,7 +69,8 @@ internal sealed class RequestPreviewContent : HttpContent
         base.Dispose(disposing);
     }
 
-    private sealed class PreviewWriteStream(Stream destination, RequestPreviewContent preview) : Stream
+    // Copies successfully forwarded bytes without taking ownership of the destination stream.
+    private sealed class BodyCaptureWriteStream(Stream destination, RequestBodyCaptureContent capture) : Stream
     {
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -83,7 +88,7 @@ internal sealed class RequestPreviewContent : HttpContent
         public override void Write(ReadOnlySpan<byte> buffer)
         {
             destination.Write(buffer);
-            preview.Append(buffer);
+            capture.Append(buffer);
         }
 
         public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token)
@@ -92,7 +97,7 @@ internal sealed class RequestPreviewContent : HttpContent
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
         {
             await destination.WriteAsync(buffer, token);
-            preview.Append(buffer.Span);
+            capture.Append(buffer.Span);
         }
     }
 }

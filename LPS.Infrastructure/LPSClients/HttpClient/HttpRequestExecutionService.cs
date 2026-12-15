@@ -39,7 +39,7 @@ internal sealed class HttpRequestExecutionService(
 
     public async Task<HttpResponse> SendAsync(HttpRequest request, HttpClient client,
         HttpRequestDiagnostics diagnostics, CancellationToken token, HttpRequestMetrics? metrics = null,
-        ResponseBodyPreview? capture = null,
+        BoundedBodyBuffer? capture = null,
         Func<HttpResponse.SetupCommand, HostKey, CancellationToken, Task<TimeSpan>>? downloadEmbeddedResourcesAsync = null)
     {
         ArgumentNullException.ThrowIfNull(request);

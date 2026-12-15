@@ -12,23 +12,25 @@ using LPS.Infrastructure.LPSClients.ResponseService;
 
 namespace LPS.Infrastructure.LPSClients;
 
+/// <summary>Records one request attempt for logs and sent-request previews without executing it.</summary>
 internal sealed class HttpRequestDiagnostics(
     HttpRequest request, string sessionId, int attempt, ILogger logger, IRuntimeOperationIdProvider operation,
     bool logBody, int? previewBytes = null)
 {
     private const int MaximumLoggedBodyBytes = 16 * 1024;
     private readonly bool _verbose = logger.IsEnabled(LPSLoggingLevel.Verbose);
-    private RequestPreviewContent? _body;
+    private RequestBodyCaptureContent? _body;
     private ResolvedRequestLog? _resolved;
     private bool _requestLogged;
     private string Context => $"Client: {sessionId} - Request ID: {request.Id} - Request: '{request.Name}' - Attempt: {attempt}";
     public HttpRequestPreview? RequestPreview { get; private set; }
 
+    /// <summary>Attaches a bounded body copy only when logging or sent-request inspection needs it.</summary>
     public void TrackBody(HttpRequestMessage message)
     {
         if (message.Content != null && (previewBytes != null || (logBody && _verbose)))
         {
-            _body = new RequestPreviewContent(message.Content, previewBytes ?? MaximumLoggedBodyBytes);
+            _body = new RequestBodyCaptureContent(message.Content, previewBytes ?? MaximumLoggedBodyBytes);
             message.Content = _body;
         }
     }
