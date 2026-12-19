@@ -1982,6 +1982,253 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, "http")]
+    [InlineData(true, "http")]
+    [InlineData(false, "transport")]
+    [InlineData(true, "transport")]
+    [InlineData(false, "timeout")]
+    [InlineData(true, "timeout")]
+    public async Task Retries_PreviewRecoversAndShowsOnlyTheFinalExchange(bool sequence, string failure)
+    {
+        var attempts = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((_, _) =>
+            {
+                if (++attempts == 1)
+                {
+                    if (failure == "transport")
+                        return Task.FromException<HttpResponseMessage>(new HttpRequestException("Initial transport failure."));
+                    if (failure == "timeout")
+                        return Task.FromException<HttpResponseMessage>(new TaskCanceledException("Initial timeout."));
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("old") });
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("final") });
+            });
+        var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = CreateRequestService(client, diagnostics.Object);
+        var request = new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET",
+            Retry = new() { MaxRetries = "1", DelayInMs = "1" }
+        };
+        var original = JsonSerializer.Serialize(request);
+        var result = sequence
+            ? Assert.Single(await service.SendAsync(new HttpIterationDto
+            {
+                Name = "Retry", HttpRequest = null, HttpRequests = [request]
+            }, CancellationToken.None))
+            : await service.SendAsync(request, CancellationToken.None);
+
+        Assert.Equal(2, attempts);
+        Assert.Equal(200, result.StatusCode);
+        Assert.Equal("final", result.Body);
+        Assert.Equal("https://example.test/", result.Request!.Url);
+        Assert.Equal(original, JsonSerializer.Serialize(request));
+        Assert.Contains(diagnostics.Invocations, invocation => invocation.Method.Name == "Log"
+            && invocation.Arguments[2]?.ToString()?.Contains("Attempt: 2 - Response received") == true);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Retries_SequenceSharesConfiguredCaptureFreshnessAndRunsExpressionsOnce(bool refresh)
+    {
+        var attempts = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((message, _) =>
+            {
+                if (message.RequestUri!.AbsolutePath == "/login")
+                {
+                    Assert.Equal("1", message.Headers.GetValues("X-Stage").Single());
+                    attempts++;
+                    return Task.FromResult(new HttpResponseMessage(attempts == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
+                    {
+                        Content = new StringContent($"{{\"token\":\"token-{attempts}\"}}", Encoding.UTF8, "application/json")
+                    });
+                }
+                Assert.Equal("/next", message.RequestUri.AbsolutePath);
+                Assert.Equal("2", message.Headers.GetValues("X-Stage").Single());
+                Assert.Equal(refresh ? "token-2" : "token-1", message.Headers.GetValues("X-Token").Single());
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        {
+            Name = "Retry captures", HttpRequest = null,
+            HttpRequests =
+            [
+                new() {
+                    Name = "Login", URL = "https://example.test/login", HttpMethod = "GET",
+                    Before = ["${setvariableif(variable=Stage, condition=true, value=${Stage}+1, as=int)}"],
+                    After = ["${setvariableif(variable=Stage, condition=true, value=${Stage}+1, as=int)}"],
+                    HttpHeaders = new() { ["X-Stage"] = "${Stage}" },
+                    Capture = new() { To = "Login", As = "Json" }, CaptureEveryResponse = refresh.ToString(),
+                    Retry = new() { If = "${Login.StatusCode} >= 500", MaxRetries = "2", DelayInMs = "1" }
+                },
+                new() {
+                    URL = "https://example.test/next", HttpMethod = "GET",
+                    HttpHeaders = new() { ["X-Stage"] = "${Stage}", ["X-Token"] = "${Login.Body.token}" }
+                }
+            ]
+        }, [new() { Name = "Stage", Value = "0", As = "Int" }], CancellationToken.None);
+
+        Assert.Equal(refresh ? 2 : 3, attempts);
+        Assert.Equal(2, results.Count);
+        Assert.Equal(200, results[0].StatusCode);
+        Assert.Equal($"{{\"token\":\"token-{attempts}\"}}", results[0].Body);
+        Assert.Equal(refresh ? "token-2" : "token-1", results[1].Request!.Headers["X-Token"].Single());
+    }
+
+    [Theory]
+    [InlineData(200)]
+    [InlineData(503)]
+    public async Task Retries_ExhaustionReturnsTheFinalHttpResponseEvenWhenRetryIfIsOmitted(int status)
+    {
+        var attempts = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent($"attempt-{++attempts}") });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET",
+            Retry = new() { MaxRetries = "2", DelayInMs = "1", Strategy = "Exponential", MaxDelayInMs = "2" }
+        }, CancellationToken.None);
+
+        Assert.Equal(3, attempts);
+        Assert.Equal(status, result.StatusCode);
+        Assert.Equal("attempt-3", result.Body);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Retries_FinalTransportFailureIsReportedInsteadOfReturningAnEarlierResponse(bool initialResponse)
+    {
+        var attempts = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((_, _) =>
+            {
+                if (++attempts == 1 && initialResponse)
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("old") });
+                return Task.FromException<HttpResponseMessage>(new HttpRequestException($"Transport failure {attempts}."));
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => CreateRequestService(client).SendAsync(
+            new HttpIterationDto
+            {
+                Name = "Retry failure", HttpRequest = null,
+                HttpRequests =
+                [
+                    new() { URL = "https://example.test/first", HttpMethod = "GET", Retry = new() { MaxRetries = "2", DelayInMs = "1" } },
+                    new() { URL = "https://example.test/not-sent", HttpMethod = "GET" }
+                ]
+            }, CancellationToken.None));
+
+        Assert.Equal(3, attempts);
+        Assert.Equal("Transport failure 3.", failure.Message);
+    }
+
+    [Fact]
+    public async Task Retries_PreviewStopIfWinsBeforeEvaluatingRetryIf()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET",
+            Retry = new() { StopIf = "true", If = "invalid expression =", MaxRetries = "2", DelayInMs = "1" }
+        }, CancellationToken.None);
+
+        Assert.Equal(503, result.StatusCode);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Retries_CancellingPreviewDuringBackoffStopsAttemptsAndAfter()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        using var cancellation = new CancellationTokenSource();
+        var send = CreateRequestService(client, diagnostics.Object).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", After = ["${AfterRetryMarker}"],
+            Retry = new() { MaxRetries = "2", DelayInMs = int.MaxValue.ToString() }
+        }, cancellation.Token);
+        Assert.False(send.IsCompleted);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+        Assert.DoesNotContain(diagnostics.Invocations, invocation => invocation.Method.Name == "Log"
+            && invocation.Arguments[2]?.ToString()?.Contains("AfterRetryMarker") == true);
+    }
+
+    [Fact]
+    public async Task Retries_PreviewLatencyDescribesTheFinalAttemptNotThinkTimeOrPreviousAttempts()
+    {
+        var attempts = 0;
+        var elapsed = Stopwatch.StartNew();
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (_, token) =>
+            {
+                if (++attempts == 1) await Task.Delay(250, token);
+                return new HttpResponseMessage(attempts == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", ThinkTime = "200",
+            Retry = new() { MaxRetries = "1", DelayInMs = "200" }
+        }, CancellationToken.None);
+
+        Assert.Equal(2, attempts);
+        Assert.True(elapsed.Elapsed.TotalMilliseconds >= 618);
+        Assert.True(result.ElapsedMilliseconds < 200, "Preview latency must describe only the final HTTP attempt.");
+    }
+
+    [Theory]
+    [InlineData(false, "0", "Fixed", "1", "")]
+    [InlineData(true, "0", "Fixed", "1", "")]
+    [InlineData(false, "1", "Unknown", "1", "")]
+    [InlineData(true, "1", "Unknown", "1", "")]
+    [InlineData(false, "1", "Fixed", "0", "")]
+    [InlineData(false, "1", "Exponential", "5", "2")]
+    public async Task Retries_InvalidPreviewPoliciesAreRejectedBeforeSending(
+        bool sequence, string maximum, string strategy, string delay, string cap)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = CreateRequestService(client);
+        var request = new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET",
+            Retry = new() { MaxRetries = maximum, Strategy = strategy, DelayInMs = delay, MaxDelayInMs = cap }
+        };
+        await Assert.ThrowsAsync<ValidationException>(async () =>
+        {
+            if (sequence)
+                await service.SendAsync(new HttpIterationDto
+                {
+                    Name = "Invalid retry", HttpRequest = null, HttpRequests = [request]
+                }, CancellationToken.None);
+            else
+                await service.SendAsync(request, CancellationToken.None);
+        });
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]

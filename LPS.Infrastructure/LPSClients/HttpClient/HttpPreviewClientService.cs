@@ -1,3 +1,4 @@
+using System;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,7 +17,7 @@ public interface IHttpPreviewClientService
 {
     string SessionId { get; }
     Task<HttpResponsePreview> SendAsync(HttpRequest request, int maximumBodyBytes,
-        CancellationToken token = default, HttpClient? transport = null);
+        CancellationToken token = default, HttpClient? transport = null, int attempt = 1);
 }
 
 public sealed class HttpPreviewClientService : IHttpPreviewClientService
@@ -42,10 +43,11 @@ public sealed class HttpPreviewClientService : IHttpPreviewClientService
     }
 
     public async Task<HttpResponsePreview> SendAsync(HttpRequest request, int maximumBodyBytes,
-        CancellationToken token = default, HttpClient? transport = null)
+        CancellationToken token = default, HttpClient? transport = null, int attempt = 1)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(attempt);
         using var body = new BoundedBodyBuffer(maximumBodyBytes);
-        var diagnostics = new HttpRequestDiagnostics(request, SessionId, 1, _logger, _operation, _logBody, maximumBodyBytes);
+        var diagnostics = new HttpRequestDiagnostics(request, SessionId, attempt, _logger, _operation, _logBody, maximumBodyBytes);
         var response = await _execution.SendAsync(request, transport ?? _client, diagnostics, token, capture: body);
         return new(response, body.HttpVersion, body.Headers, body.ToArray(), body.Truncated, diagnostics.RequestPreview);
     }

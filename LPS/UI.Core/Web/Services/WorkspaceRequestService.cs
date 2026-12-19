@@ -50,9 +50,9 @@ public sealed class WorkspaceRequestService(
     public async Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(request);
-        RejectRetries(request);
+        // Retry validation rules target the DTO itself (the empty property path).
         var validation = new LPSValidators.RequestValidator(request).Validate(request,
-            options => options.IncludeProperties(nameof(HttpRequestDto.ThinkTime)));
+            options => options.IncludeProperties(nameof(HttpRequestDto.ThinkTime), string.Empty));
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
         return (await SendRequestsAsync([request], null, [], token))[0];
@@ -86,8 +86,6 @@ public sealed class WorkspaceRequestService(
         }
         if (iteration.HttpRequests == null)
             throw new ArgumentException("Choose an ordered iteration to test a sequence.");
-        foreach (var request in iteration.HttpRequests)
-            if (request != null) RejectRetries(request);
         var validation = new LPSValidators.IterationValidator(iteration).Validate();
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
@@ -192,7 +190,7 @@ public sealed class WorkspaceRequestService(
                     ValidatePreviewRequest(request);
                     HttpResponsePreview? preview = null;
                     double elapsed = 0;
-                    var status = await executor.ExecuteAsync(request, engine.SessionId, async (_, cancellation) =>
+                    var status = await executor.ExecuteAsync(request, engine.SessionId, async (attempt, cancellation) =>
                     {
                         using var certificate = LoadCertificate(request);
                         using var certificateClient = certificate == null ? null
@@ -200,7 +198,7 @@ public sealed class WorkspaceRequestService(
                         var started = Stopwatch.GetTimestamp();
                         try
                         {
-                            preview = await engine.SendAsync(request, MaximumBodyBytes, cancellation, certificateClient);
+                            preview = await engine.SendAsync(request, MaximumBodyBytes, cancellation, certificateClient, attempt);
                         }
                         catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
                         {
@@ -293,12 +291,6 @@ public sealed class WorkspaceRequestService(
             throw new ArgumentException("Choose HTTP 1.1 or 2.0.");
         if (!string.IsNullOrWhiteSpace(request.ClientCertificatePath) && uri.Scheme != "https")
             throw new ArgumentException("Client certificate authentication requires an HTTPS request URL.");
-    }
-
-    private static void RejectRetries(HttpRequestDto request)
-    {
-        if (request.Retry != null)
-            throw new ArgumentException("Test API sends each page at most once. Use Run test for retries.");
     }
 
     private static async Task<WorkspaceRequestResult> FormatPreviewAsync(HttpResponsePreview preview, double elapsed, CancellationToken token)
