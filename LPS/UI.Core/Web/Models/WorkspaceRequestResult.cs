@@ -1,8 +1,8 @@
 namespace LPS.UI.Core.Web.Models;
 
-/// <summary>The bounded sent request and received response from a workspace API preview.</summary>
+/// <summary>A workspace API check, with bounded HTTP details when sent or a reason when skipped.</summary>
 public sealed record WorkspaceRequestResult(
-    int StatusCode,
+    int? StatusCode,
     string ReasonPhrase,
     string HttpVersion,
     IReadOnlyDictionary<string, string[]> Headers,
@@ -12,7 +12,9 @@ public sealed record WorkspaceRequestResult(
     bool Truncated,
     double ElapsedMilliseconds,
     string? BodyBase64 = null,
-    WorkspaceSentRequest? Request = null);
+    WorkspaceSentRequest? Request = null,
+    bool Skipped = false,
+    string? SkipReason = null);
 
 /// <summary>The resolved HTTP client request, including a bounded copy of its serialized body, not a raw network capture.</summary>
 public sealed record WorkspaceSentRequest(

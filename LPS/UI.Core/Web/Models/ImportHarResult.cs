@@ -19,4 +19,5 @@ public sealed record ImportHarResult(
 /// contents). <see cref="PlaceholderPath"/> is the generated placeholder and needs a real local path
 /// before the request can run.
 /// </summary>
-public sealed record HarFileUploadPlaceholder(string IterationName, string FieldName, string OriginalFileName, string PlaceholderPath);
+public sealed record HarFileUploadPlaceholder(string IterationName, string FieldName, string OriginalFileName,
+    string PlaceholderPath, string? PageName = null);

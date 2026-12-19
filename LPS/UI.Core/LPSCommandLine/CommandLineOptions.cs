@@ -452,25 +452,25 @@ namespace LPS.UI.Core.LPSCommandLine
             };
 
             public static Option<bool> RunInParallelOption { get; } = new Option<bool>(
-                "--run-in-parallel", () => false, "Run the round's clients in parallel")
+                "--run-in-parallel", () => false, "Run the round's iterations in parallel; pages within a journey stay ordered")
             {
                 IsRequired = false
             };
 
             public static Option<string> RequestCountOption { get; } = new Option<string>(
-                "--request-count", "Requests per client for each iteration (request-count mode, default 1)")
+                "--request-count", "Complete journey repetitions per client (request-count mode, default 1)")
             {
                 IsRequired = false
             };
 
             public static Option<string> DurationOption { get; } = new Option<string>(
-                "--duration", "Run each iteration for this many seconds (switches to duration mode)")
+                "--duration", "Repeat the recorded journey for this many seconds per client (switches to duration mode)")
             {
                 IsRequired = false
             };
 
             public static Option<bool> ThinkTimeOption { get; } = new Option<bool>(
-                "--think-time", () => false, "Write each request's think time (the idle gap in the recording) as the iteration's startupDelay")
+                "--think-time", () => false, "Preserve recorded idle gaps as each page's thinkTime before it is sent")
             {
                 IsRequired = false
             };

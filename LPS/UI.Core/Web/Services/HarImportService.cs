@@ -56,7 +56,7 @@ public sealed class HarImportService : IHarImportService
         var planName = string.IsNullOrWhiteSpace(options.PlanName) ? "Imported HAR" : options.PlanName!;
         var conversion = new HarToPlanConverter().Convert(har!, filter, planName, shape);
         var importedRound = conversion.Plan.Rounds[0];
-        var importedCount = importedRound.Iterations?.Count ?? 0;
+        var importedCount = importedRound.Iterations?.Sum(iteration => iteration.Requests.Count()) ?? 0;
 
         var warnings = new List<string>();
         if (importedCount == 0)
@@ -70,17 +70,9 @@ public sealed class HarImportService : IHarImportService
         var validation = new PlanValidator(conversion.Plan).Validate();
         warnings.AddRange(validation.Errors.Select(error => error.ErrorMessage));
 
-        // Resolve each pending upload's generated placeholder path from the converted plan itself,
-        // rather than recomputing it, so the UI always shows the exact value the plan contains.
         var fileUploads = conversion.FileUploads.Select(upload =>
-        {
-            var placeholderPath = importedRound.Iterations?
-                .FirstOrDefault(iteration => iteration.Name == upload.IterationName)?
-                .HttpRequest?.Payload?.Multipart?.Files?
-                .FirstOrDefault(file => file.Name == upload.FieldName)?
-                .Path ?? string.Empty;
-            return new HarFileUploadPlaceholder(upload.IterationName, upload.FieldName, upload.OriginalFileName, placeholderPath);
-        }).ToArray();
+            new HarFileUploadPlaceholder(importedRound.Iterations.Single().Name, upload.FieldName,
+                upload.OriginalFileName, upload.File.Path, upload.PageName)).ToArray();
 
         if (fileUploads.Length > 0)
         {

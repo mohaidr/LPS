@@ -77,12 +77,13 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Single(Directory.GetFiles(_directory));
     }
 
-    private static WorkspaceRequestService CreateRequestService(HttpClient client)
+    private static WorkspaceRequestService CreateRequestService(HttpClient client,
+        Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>? diagnostics = null)
     {
         var settings = new Mock<IWorkspaceSettingsService>();
         settings.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings(), false));
-        return new WorkspaceRequestService(client, settings.Object, NullLogger<WorkspaceRequestService>.Instance);
+        return new WorkspaceRequestService(client, settings.Object, diagnostics ?? NullLogger<WorkspaceRequestService>.Instance);
     }
 
     private static DomainHttpRequest MapEngineRequest(HttpRequestDto request, IPlaceholderResolverService resolver, RequestSequenceUrl? sequenceUrl = null)
@@ -1851,6 +1852,167 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Expressions_PreviewSharesRuntimeOrderCapturesAndSessionVariablesAcrossPages()
+    {
+        var sent = new List<string>();
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((message, _) =>
+            {
+                var path = message.RequestUri!.AbsolutePath;
+                sent.Add(path);
+                var expected = path switch
+                {
+                    "/first" => "2",
+                    "/error" => "42",
+                    "/last" => "84",
+                    "/isolated" => "stage:${Stage}",
+                    _ => throw new InvalidOperationException("A skipped page must not be sent.")
+                };
+                Assert.Equal(expected, message.Headers.GetValues("X-Stage").Single());
+                return Task.FromResult(new HttpResponseMessage(path == "/error" ? HttpStatusCode.InternalServerError : HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"id\":42}", Encoding.UTF8, "application/json")
+                });
+            });
+        var iteration = new HttpIterationDto
+        {
+            Name = "Expressions", HttpRequest = null,
+            Before = ["${setvariableif(variable=Stage, condition=true, value=1, as=int)}"],
+            SkipIf = "${Stage} = -1",
+            HttpRequests =
+            [
+                new() {
+                    Name = "First", URL = "https://example.test/first", HttpMethod = "GET",
+                    Before = ["${setvariableif(variable=Stage, condition=${Stage} = 1, value=2, default=999, as=int)}"],
+                    HttpHeaders = new() { ["X-Stage"] = "${Stage}" },
+                    Capture = new() { To = "First", As = "Json" },
+                    After = ["${setvariableif(variable=Stage, condition=true, value=${First.Body.id}, as=int)}"]
+                },
+                new() {
+                    Name = "Skipped", URL = "https://example.test/skipped", HttpMethod = "GET",
+                    ThinkTime = int.MaxValue.ToString(),
+                    Before = ["${setvariableif(variable=SkipPage, condition=${Stage} = 42, value=true, default=false, as=bool)}"],
+                    SkipIf = "${SkipPage}",
+                    After = ["${setvariableif(variable=Stage, condition=true, value=999, as=int)}"]
+                },
+                new() {
+                    Name = "Error", URL = "https://example.test/error", HttpMethod = "GET",
+                    HttpHeaders = new() { ["X-Stage"] = "${Stage}" },
+                    After = ["${setvariableif(variable=Stage, condition=true, value=84, as=int)}"]
+                },
+                new() { Name = "Last", URL = "https://example.test/last", HttpMethod = "GET",
+                    HttpHeaders = new() { ["X-Stage"] = "${Stage}" } }
+            ]
+        };
+        var original = JsonSerializer.Serialize(iteration);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = CreateRequestService(client);
+        var results = await service.SendAsync(iteration, [new() { Name = "Stage", Value = "0", As = "Int" }], CancellationToken.None);
+
+        Assert.Equal(new[] { "/first", "/error", "/last" }, sent);
+        Assert.Equal(new int?[] { 200, null, 500, 200 }, results.Select(result => result.StatusCode));
+        Assert.True(results[1].Skipped);
+        Assert.Null(results[1].Request);
+        Assert.Contains("${SkipPage}", results[1].SkipReason);
+        Assert.Equal(original, JsonSerializer.Serialize(iteration));
+
+        await service.SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test/isolated", HttpMethod = "GET",
+            HttpHeaders = new() { ["X-Stage"] = "stage:${Stage}" }
+        }, CancellationToken.None);
+        Assert.Equal("/isolated", sent[^1]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Expressions_SingleAndSequenceChecksRunBeforeThenSkipAndOnlyRunAfterWhenExecuted(
+        bool sequence, bool skip)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
+        var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = CreateRequestService(client, diagnostics.Object);
+        var before = new List<string> { $"${{setvariableif(variable=SkipCheck, condition=true, value={skip.ToString().ToLowerInvariant()}, as=bool)}}" };
+        var request = new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET",
+            ThinkTime = skip ? int.MaxValue.ToString() : null
+        };
+        IReadOnlyList<WorkspaceRequestResult> results;
+        if (sequence)
+        {
+            results = await service.SendAsync(new HttpIterationDto
+            {
+                Name = "Sequence", HttpRequest = null, HttpRequests = [request, request],
+                Before = before, SkipIf = "${SkipCheck}", After = ["${AfterCheckMarker}"]
+            }, CancellationToken.None);
+        }
+        else
+        {
+            request.Before = before;
+            request.SkipIf = "${SkipCheck}";
+            request.After = ["${AfterCheckMarker}"];
+            results = [await service.SendAsync(request, CancellationToken.None)];
+        }
+        Assert.All(results, result =>
+        {
+            Assert.Equal(skip, result.Skipped);
+            Assert.Equal(skip ? null : (int?)200, result.StatusCode);
+            if (skip)
+            {
+                Assert.Null(result.Request);
+                Assert.Contains("skipIf", result.SkipReason);
+                var json = JsonSerializer.SerializeToElement(result, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                Assert.True(json.GetProperty("skipped").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, json.GetProperty("statusCode").ValueKind);
+            }
+        });
+        Assert.Equal(!skip, diagnostics.Invocations.Any(invocation => invocation.Method.Name == "Log"
+            && invocation.Arguments[2]?.ToString()?.Contains("AfterCheckMarker") == true));
+        handler.Protected().Verify("SendAsync", Times.Exactly(skip ? 0 : results.Count),
+            ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expressions_TransportFailureRunsAfterButCancellationDoesNot(bool cancel)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((_, token) =>
+            {
+                if (cancel)
+                {
+                    cancellation.Cancel();
+                    token.ThrowIfCancellationRequested();
+                }
+                throw new HttpRequestException("Test transport failure.");
+            });
+        var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var send = CreateRequestService(client, diagnostics.Object).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET", After = ["${AfterFailureMarker}"]
+        }, cancellation.Token);
+
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
+        else
+            await Assert.ThrowsAsync<HttpRequestException>(() => send);
+        Assert.Equal(!cancel, diagnostics.Invocations.Any(invocation => invocation.Method.Name == "Log"
+            && invocation.Arguments[2]?.ToString()?.Contains("AfterFailureMarker") == true));
+    }
+
+    [Fact]
     public async Task OrderedPages_PreviewShowsResolvedSentUrlHeadersAndBodyEvenForHttpErrors()
     {
         const string body = "{\"userId\":1,\"username\":\"Bret\"}";
@@ -1983,7 +2145,7 @@ public class WorkspaceServiceTests : IDisposable
         var results = await CreateRequestService(client).SendAsync(iteration, CancellationToken.None);
 
         Assert.Equal(new[] { "/users/1", "/post", "/get" }, sent);
-        Assert.Equal(new[] { 200, statusCode, 422 }, results.Select(result => result.StatusCode));
+        Assert.Equal(new int?[] { 200, statusCode, 422 }, results.Select(result => result.StatusCode));
         Assert.Equal(responseBody, results[1].Body);
         Assert.Equal("https://example.test/get?userId=", results[2].Request!.Url);
         Assert.Equal("user:", results[2].Request!.Headers["X-User-Id"].Single());
@@ -2171,10 +2333,12 @@ public class WorkspaceServiceTests : IDisposable
         await Task.WhenAll(service.SendAsync(sequence("first"), timeout.Token), service.SendAsync(sequence("second"), timeout.Token));
         Assert.Equal("Bearer first", replies["first"]);
         Assert.Equal("Bearer second", replies["second"]);
-        await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(new HttpRequestDto
+        var isolated = await service.SendAsync(new HttpRequestDto
         {
             URL = "https://example.test/check", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "${Login.Body.token}" }
-        }, timeout.Token));
+        }, timeout.Token);
+        Assert.Equal(200, isolated.StatusCode);
+        Assert.Equal("${Login.Body.token}", replies["check"]);
     }
 
     [Theory]

@@ -7,6 +7,8 @@ using FluentValidation;
 using FluentValidation.Results;
 using LPS.AutoMapper;
 using LPS.Domain.Common.Interfaces;
+using LPS.Domain.Domain.Common.Extensions;
+using LPS.Domain.Domain.Common.Interfaces;
 using LPS.Domain.LPSFlow.LPSHandlers;
 using LPS.Domain.LPSRequest.LPSHttpRequest;
 using LPS.Infrastructure.Caching;
@@ -47,7 +49,7 @@ public sealed class WorkspaceRequestService(
     public async Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(request);
-        RejectExecutionExpressions(request);
+        RejectRetries(request);
         var validation = new LPSValidators.RequestValidator(request).Validate(request,
             options => options.IncludeProperties(nameof(HttpRequestDto.ThinkTime)));
         if (!validation.IsValid)
@@ -83,19 +85,18 @@ public sealed class WorkspaceRequestService(
         }
         if (iteration.HttpRequests == null)
             throw new ArgumentException("Choose an ordered iteration to test a sequence.");
-        if (!string.IsNullOrWhiteSpace(iteration.SkipIf) || iteration.Before?.Count > 0 || iteration.After?.Count > 0)
-            throw new ArgumentException("Use Run test for retries, conditions, and before/after expressions.");
         foreach (var request in iteration.HttpRequests)
-            if (request != null) RejectExecutionExpressions(request);
+            if (request != null) RejectRetries(request);
         var validation = new LPSValidators.IterationValidator(iteration).Validate();
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
-        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, definitions, token);
+        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, definitions, token, iteration);
     }
 
     private async Task<IReadOnlyList<WorkspaceRequestResult>> SendRequestsAsync(
         IReadOnlyList<HttpRequestDto> requests, string? baseUrl,
-        IEnumerable<(VariableDto Variable, string Path)> definitions, CancellationToken token)
+        IEnumerable<(VariableDto Variable, string Path)> definitions, CancellationToken token,
+        HttpIterationDto? iteration = null)
     {
         var logger = new PreviewLogger(diagnostics);
         var operation = new RuntimeOperationIdProvider();
@@ -110,12 +111,13 @@ public sealed class WorkspaceRequestService(
         services.AddSingleton<IVariableManager>(variables);
         services.AddSingleton<ICacheService<string>>(bodies);
         services.AddSingleton<INodeMetadata>(_ => new NodeMetadata(ClusterConfiguration.GetDefaultInstance(INode.NodeIP, 0)));
-        services.AddSingleton<LPS.Domain.Domain.Common.Interfaces.IExpressionEvaluator, ExpressionEvaluator>();
+        services.AddSingleton<IExpressionEvaluator, ExpressionEvaluator>();
         services.AddPlaceholderResolution();
         services.AddSingleton<IPlaceholderProcessor>(provider => new PreviewPlaceholderProcessor(
             new PlaceholderProcessor(provider.GetServices<IPlaceholderMethod>(), sessions, variables, operation, logger), token));
         using var provider = services.BuildServiceProvider();
         var resolver = provider.GetRequiredService<IPlaceholderResolverService>();
+        var evaluator = provider.GetRequiredService<IExpressionEvaluator>();
         var factory = new VariableFactory(resolver, logger, operation);
         foreach (var (definition, path) in definitions)
         {
@@ -147,56 +149,105 @@ public sealed class WorkspaceRequestService(
             configuration.AddProfile(new DtoToCommandProfile(resolver, engine.SessionId)),
             Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance).CreateMapper();
         var results = new List<WorkspaceRequestResult>();
+        WorkspaceRequestResult SkippedResult(string reason)
+        {
+            logger.Log(reason, LPSLoggingLevel.Information, token);
+            return new(null, "", "", new Dictionary<string, string[]>(), "", "text", 0, false, 0,
+                Skipped: true, SkipReason: reason);
+        }
         try
         {
-            foreach (var draft in requests)
+            if (iteration != null)
             {
-                token.ThrowIfCancellationRequested();
-                draft.DeepCopy(out var copy);
-                var sequenceUrl = baseUrl == null && RequestSequenceUrl.IsAbsolute(copy.URL)
-                    ? null : new RequestSequenceUrl(baseUrl, copy.URL);
-                copy.URL = sequenceUrl?.Url ?? copy.URL;
-                copy.HttpMethod = await resolver.ResolvePlaceholdersAsync<string>(copy.HttpMethod, engine.SessionId, token);
-                copy.HttpVersion = await resolver.ResolvePlaceholdersAsync<string>(copy.HttpVersion, engine.SessionId, token);
-                if (string.IsNullOrWhiteSpace(copy.HttpMethod))
-                    throw new ArgumentException("Choose a supported HTTP method.");
-                if (!MessageService.SupportsContent(copy.HttpMethod)) copy.Payload = null;
-                // Preview sends the chosen page, not its embedded resources or saved-response files.
-                copy.SaveResponse = "false";
-                copy.DownloadHtmlEmbeddedResources = "false";
-                var request = BuildRequest(copy, sequenceUrl, mapper, logger, operation);
-                ValidatePreviewRequest(request);
-                using var certificate = LoadCertificate(request);
-                using var certificateClient = certificate == null ? null
-                    : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
-                await request.ApplyThinkTimeAsync(token);
-                var started = Stopwatch.GetTimestamp();
-                HttpResponsePreview preview;
-                try
+                await evaluator.RunExpressionsAsync(iteration.Before, engine.SessionId, token);
+
+                if (await evaluator.EvaluateAsync(iteration.SkipIf, engine.SessionId, token))
                 {
-                    preview = await engine.SendAsync(request, MaximumBodyBytes, token, certificateClient);
+                    token.ThrowIfCancellationRequested();
+                    var skipped = SkippedResult($"Sequence skipped because iteration skipIf '{iteration.SkipIf}' evaluated to true. No requests were sent.");
+                    return Enumerable.Repeat(skipped, requests.Count).ToArray();
                 }
-                catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
-                {
-                    var page = results.Count + 1;
-                    var name = string.IsNullOrWhiteSpace(draft.Name) ? $"page {page}" : $"'{draft.Name}' (page {page})";
-                    var message = $"Request {name} could not be sent. {exception.Message}";
-                    if (results.Count > 0)
-                    {
-                        var previous = results[^1];
-                        var previousName = requests[results.Count - 1].Name;
-                        var previousLabel = string.IsNullOrWhiteSpace(previousName) ? $"page {results.Count}" : $"'{previousName}'";
-                        message += $" The preceding request {previousLabel} returned HTTP {previous.StatusCode}" +
-                            (previous.BodyBytes == 0 ? " with an empty response body." : ".");
-                    }
-                    throw new ArgumentException(message, exception);
-                }
-                catch (OperationCanceledException) when (!token.IsCancellationRequested)
-                {
-                    throw new TimeoutException("The API request timed out.");
-                }
-                results.Add(await FormatPreviewAsync(preview, Stopwatch.GetElapsedTime(started).TotalMilliseconds, token));
             }
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                foreach (var draft in requests)
+                {
+                    token.ThrowIfCancellationRequested();
+                    draft.DeepCopy(out var copy);
+                    var sequenceUrl = baseUrl == null && RequestSequenceUrl.IsAbsolute(copy.URL)
+                        ? null : new RequestSequenceUrl(baseUrl, copy.URL);
+                    copy.URL = sequenceUrl?.Url ?? copy.URL;
+                    copy.HttpMethod = await resolver.ResolvePlaceholdersAsync<string>(copy.HttpMethod, engine.SessionId, token);
+                    copy.HttpVersion = await resolver.ResolvePlaceholdersAsync<string>(copy.HttpVersion, engine.SessionId, token);
+                    if (string.IsNullOrWhiteSpace(copy.HttpMethod))
+                        throw new ArgumentException("Choose a supported HTTP method.");
+                    if (!MessageService.SupportsContent(copy.HttpMethod)) copy.Payload = null;
+                    // Preview sends the chosen page, not its embedded resources or saved-response files.
+                    copy.SaveResponse = "false";
+                    copy.DownloadHtmlEmbeddedResources = "false";
+                    var request = BuildRequest(copy, sequenceUrl, mapper, logger, operation);
+                    ValidatePreviewRequest(request);
+                    await evaluator.RunExpressionsAsync(request.Before, engine.SessionId, token);
+
+                    if (await evaluator.EvaluateAsync(request.SkipIf, engine.SessionId, token))
+                    {
+                        token.ThrowIfCancellationRequested();
+                        results.Add(SkippedResult($"Request skipped because skipIf '{request.SkipIf}' evaluated to true. No request was sent."));
+                        continue;
+                    }
+                    token.ThrowIfCancellationRequested();
+                    HttpResponsePreview preview;
+                    double elapsed;
+                    try
+                    {
+                        using var certificate = LoadCertificate(request);
+                        using var certificateClient = certificate == null ? null
+                            : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
+                        await request.ApplyThinkTimeAsync(token);
+                        var started = Stopwatch.GetTimestamp();
+                        try
+                        {
+                            preview = await engine.SendAsync(request, MaximumBodyBytes, token, certificateClient);
+                        }
+                        catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
+                        {
+                            var page = results.Count + 1;
+                            var name = string.IsNullOrWhiteSpace(draft.Name) ? $"page {page}" : $"'{draft.Name}' (page {page})";
+                            var message = $"Request {name} could not be sent. {exception.Message}";
+                            if (results.Count > 0)
+                            {
+                                var previous = results[^1];
+                                var previousName = requests[results.Count - 1].Name;
+                                var previousLabel = string.IsNullOrWhiteSpace(previousName) ? $"page {results.Count}" : $"'{previousName}'";
+                                message += previous.Skipped
+                                    ? $" The preceding request {previousLabel} was skipped."
+                                    : $" The preceding request {previousLabel} returned HTTP {previous.StatusCode}" +
+                                        (previous.BodyBytes == 0 ? " with an empty response body." : ".");
+                            }
+                            throw new ArgumentException(message, exception);
+                        }
+                        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                        {
+                            throw new TimeoutException("The API request timed out.");
+                        }
+                        elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    }
+                    finally
+                    {
+                        if (!token.IsCancellationRequested)
+                            await evaluator.RunExpressionsAsync(request.After, engine.SessionId, token);
+                    }
+                    token.ThrowIfCancellationRequested();
+                    results.Add(await FormatPreviewAsync(preview, elapsed, token));
+                }
+            }
+            finally
+            {
+                if (iteration != null && !token.IsCancellationRequested)
+                    await evaluator.RunExpressionsAsync(iteration.After, engine.SessionId, token);
+            }
+            token.ThrowIfCancellationRequested();
             return results;
         }
         finally
@@ -249,10 +300,10 @@ public sealed class WorkspaceRequestService(
             throw new ArgumentException("Client certificate authentication requires an HTTPS request URL.");
     }
 
-    private static void RejectExecutionExpressions(HttpRequestDto request)
+    private static void RejectRetries(HttpRequestDto request)
     {
-        if (request.Retry != null || !string.IsNullOrWhiteSpace(request.SkipIf) || request.Before?.Count > 0 || request.After?.Count > 0)
-            throw new ArgumentException("Test API sends each page once. Use Run test for retries, conditions, and before/after expressions.");
+        if (request.Retry != null)
+            throw new ArgumentException("Test API sends each page at most once. Use Run test for retries.");
     }
 
     private static async Task<WorkspaceRequestResult> FormatPreviewAsync(HttpResponsePreview preview, double elapsed, CancellationToken token)

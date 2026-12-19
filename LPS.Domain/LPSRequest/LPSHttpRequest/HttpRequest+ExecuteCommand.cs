@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using LPS.Domain.Common.Interfaces;
 using LPS.Domain.Domain.Common.Enums;
+using LPS.Domain.Domain.Common.Extensions;
 using LPS.Domain.Domain.Common.Interfaces;
 
 namespace LPS.Domain
@@ -33,31 +34,6 @@ namespace LPS.Domain
             readonly IExpressionEvaluator _ifEvaluator = ifEvaluator;
             private CommandExecutionStatus _executionStatus;
             public CommandExecutionStatus Status => _executionStatus;
-            //TODO: This one method and the calsses uses it are tightly coupled (behavioral coupling)
-            //and need to clean it up and use clear contracts as any change in the logic here will break
-            //the system 
-            private async Task RunBeforeExpressionsAsync(HttpRequest entity, CancellationToken token)
-            {
-                if (entity.Before == null || entity.Before.Count == 0)
-                    return;
-
-                foreach (var expression in entity.Before)
-                {
-                    await _ifEvaluator.RunAsync(expression, _httpClientService.SessionId, token);
-                }
-            }
-
-            private async Task RunAfterExpressionsAsync(HttpRequest entity, CancellationToken token)
-            {
-                if (entity.After == null || entity.After.Count == 0)
-                    return;
-
-                foreach (var expression in entity.After)
-                {
-                    await _ifEvaluator.RunAsync(expression, _httpClientService.SessionId, token);
-                }
-            }
-
             async public Task ExecuteAsync(HttpRequest entity, CancellationToken token)
             {
                 try
@@ -71,7 +47,7 @@ namespace LPS.Domain
                     entity._watchdog = this._watchdog;
                     entity._runtimeOperationIdProvider = this._runtimeOperationIdProvider;
 
-                    await RunBeforeExpressionsAsync(entity, token);
+                    await _ifEvaluator.RunExpressionsAsync(entity.Before, _httpClientService.SessionId, token);
 
                     if (await _ifEvaluator.EvaluateAsync(entity.SkipIf, _httpClientService.SessionId, token))
                     {
@@ -127,7 +103,7 @@ namespace LPS.Domain
                         await Task.Delay(delayInMs, token);
                     }
 
-                    await RunAfterExpressionsAsync(entity, token);
+                    await _ifEvaluator.RunExpressionsAsync(entity.After, _httpClientService.SessionId, token);
 
                     if (!entity.HasFailed)
                         _executionStatus = CommandExecutionStatus.Completed;

@@ -48,8 +48,9 @@ namespace LPS.UnitTest
             Assert.Equal("Checkout", result.Plan.Name);
             Assert.Equal("Captured", result.Plan.Rounds[0].Name);
             Assert.Equal("25", result.Plan.Rounds[0].NumberOfClients);
-            Assert.Equal("GET", result.Plan.Rounds[0].Iterations[0].HttpRequest.HttpMethod);
-            Assert.Equal("POST", result.Plan.Rounds[0].Iterations[1].HttpRequest.HttpMethod);
+            var journey = Assert.Single(result.Plan.Rounds[0].Iterations);
+            Assert.Null(journey.HttpRequest);
+            Assert.Equal(new[] { "GET", "POST" }, journey.HttpRequests.Select(page => page.HttpMethod));
             Assert.Empty(result.Warnings);
             Assert.Empty(result.FileUploads);
         }
@@ -64,7 +65,7 @@ namespace LPS.UnitTest
 
             Assert.Equal(2, result.CapturedRequestCount);
             Assert.Equal(1, result.ImportedRequestCount);
-            Assert.Equal("GET", result.Plan.Rounds[0].Iterations[0].HttpRequest.HttpMethod);
+            Assert.Equal("GET", result.Plan.Rounds[0].Iterations[0].HttpRequests[0].HttpMethod);
         }
 
         [Fact]
@@ -129,7 +130,24 @@ namespace LPS.UnitTest
             Assert.Equal("avatar", upload.FieldName);
             Assert.Equal("me.png", upload.OriginalFileName);
             Assert.Equal("files/me.png", upload.PlaceholderPath);
+            Assert.Equal(result.Plan.Rounds[0].Iterations[0].HttpRequests[0].Name, upload.PageName);
+            Assert.Equal(result.Plan.Rounds[0].Iterations[0].Name, upload.IterationName);
             Assert.Contains(result.Warnings, warning => warning.Contains("file upload field(s)"));
+        }
+
+        [Fact]
+        public async Task ImportAsync_PreservesPacingAsPageThinkTimeAndCountsPagesNotIterations()
+        {
+            var result = await new HarImportService().ImportAsync(Stream(TwoRequestHar),
+                new HarImportOptions { ThinkTime = true, MaxThinkTimeMs = 500, RequestCount = "4" },
+                CancellationToken.None);
+            var journey = Assert.Single(result.Plan.Rounds[0].Iterations);
+
+            Assert.Equal(2, result.ImportedRequestCount);
+            Assert.Equal("4", journey.RequestCount);
+            Assert.Equal("500", journey.HttpRequests[1].ThinkTime);
+            Assert.True(string.IsNullOrEmpty(journey.StartupDelay));
+            Assert.Empty(result.Warnings);
         }
     }
 }

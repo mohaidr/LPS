@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using LPS.Domain.LPSSession;
 using LPS.UI.Common.DTOs;
@@ -10,7 +11,7 @@ namespace LPS.UI.Core.Recording
 {
     /// <summary>
     /// Turns a parsed HAR capture into a <see cref="PlanDto"/>: each kept entry becomes one
-    /// <see cref="HttpIterationDto"/>, all grouped into a single round. The output is a starting
+    /// named request page in one ordered <see cref="HttpIterationDto"/> journey. The output is a starting
     /// draft — correlation and secret extraction are follow-ups. Multipart file parts are emitted as
     /// <see cref="FileFieldDto"/> placeholders whose path the user supplies (see <see cref="PendingFileUpload"/>).
     /// </summary>
@@ -27,13 +28,13 @@ namespace LPS.UI.Core.Recording
         {
             shape ??= new RecordPlanOptions();
 
-            var iterations = new List<HttpIterationDto>();
+            var pages = new List<HttpRequestDto>();
             var fileUploads = new List<PendingFileUpload>();
             var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             var entries = har?.Log?.Entries ?? new List<HarEntry>();
             DateTimeOffset? previousKeptEnd = null;
-            foreach (var entry in entries)
+            foreach (var entry in entries.OrderBy(entry => entry.StartedDateTime))
             {
                 if (!filter.ShouldKeep(entry))
                     continue;
@@ -41,22 +42,31 @@ namespace LPS.UI.Core.Recording
                 var request = entry.Request;
                 var name = UniqueName(BuildName(request.Method, request.Url), usedNames);
 
-                var iteration = new HttpIterationDto
+                var page = new HttpRequestDto
                 {
                     Name = name,
-                    HttpRequest = new HttpRequestDto
-                    {
-                        URL = request.Url ?? string.Empty,
-                        HttpMethod = request.Method.ToUpperInvariant(),
-                        HttpHeaders = BuildHeaders(request.Headers, filter),
-                        Payload = BuildPayload(request, name, fileUploads)
-                    }
+                    ThinkTime = null,
+                    URL = request.Url ?? string.Empty,
+                    HttpMethod = request.Method.ToUpperInvariant(),
+                    HttpHeaders = BuildHeaders(request.Headers, filter),
+                    Payload = BuildPayload(request, name, fileUploads)
                 };
-                ApplyIterationShape(iteration, shape);
-                ApplyThinkTime(iteration, entry, shape, ref previousKeptEnd);
-                iterations.Add(iteration);
+                ApplyThinkTime(page, entry, shape, ref previousKeptEnd);
+                pages.Add(page);
             }
 
+            var iterations = new List<HttpIterationDto>();
+            if (pages.Count > 0)
+            {
+                var journey = new HttpIterationDto
+                {
+                    Name = "Recorded journey",
+                    HttpRequest = null,
+                    HttpRequests = pages
+                };
+                ApplyIterationShape(journey, shape);
+                iterations.Add(journey);
+            }
             var round = new RoundDto
             {
                 Name = string.IsNullOrWhiteSpace(shape.RoundName) ? "Main" : shape.RoundName,
@@ -99,10 +109,9 @@ namespace LPS.UI.Core.Recording
             }
         }
 
-        // startupDelay = idle gap since the previous kept request finished, so a sequential replay
-        // paces itself like the recorded session. First request keeps no delay.
+        // Gaps belong to pages so every repeated journey keeps its recorded pacing.
         private static void ApplyThinkTime(
-            HttpIterationDto iteration, HarEntry entry, RecordPlanOptions shape, ref DateTimeOffset? previousKeptEnd)
+            HttpRequestDto page, HarEntry entry, RecordPlanOptions shape, ref DateTimeOffset? previousKeptEnd)
         {
             if (!shape.ThinkTime)
                 return;
@@ -116,8 +125,7 @@ namespace LPS.UI.Core.Recording
                     gapMs = 0;
                 if (shape.MaxThinkTime.HasValue && gapMs > shape.MaxThinkTime.Value)
                     gapMs = shape.MaxThinkTime.Value;
-                if (gapMs >= 1)
-                    iteration.StartupDelay = ((long)gapMs).ToString();
+                page.ThinkTime = ((int)Math.Min(gapMs, int.MaxValue)).ToString(CultureInfo.InvariantCulture);
             }
 
             previousKeptEnd = start.AddMilliseconds(entry.Time > 0 ? entry.Time : 0);
@@ -148,7 +156,7 @@ namespace LPS.UI.Core.Recording
             return result;
         }
 
-        private static PayloadDto? BuildPayload(HarRequest request, string iterationName, List<PendingFileUpload> fileUploads)
+        private static PayloadDto? BuildPayload(HarRequest request, string pageName, List<PendingFileUpload> fileUploads)
         {
             var postData = request.PostData;
             if (postData is null)
@@ -163,7 +171,7 @@ namespace LPS.UI.Core.Recording
                 && mimeType.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase)
                 && postData.Params is { Count: > 0 })
             {
-                return BuildMultipart(postData.Params, iterationName, fileUploads);
+                return BuildMultipart(postData.Params, pageName, fileUploads);
             }
 
             // Everything else (json / text / x-www-form-urlencoded) is captured as a raw body.
@@ -172,7 +180,7 @@ namespace LPS.UI.Core.Recording
                 : new PayloadDto { Type = Payload.PayloadType.Raw, Raw = postData.Text };
         }
 
-        private static PayloadDto BuildMultipart(List<HarPostParam> parameters, string iterationName, List<PendingFileUpload> fileUploads)
+        private static PayloadDto BuildMultipart(List<HarPostParam> parameters, string pageName, List<PendingFileUpload> fileUploads)
         {
             var fields = new List<TextFieldDto>();
             var files = new List<FileFieldDto>();
@@ -194,10 +202,9 @@ namespace LPS.UI.Core.Recording
                     files.Add(fileField);
                     fileUploads.Add(new PendingFileUpload
                     {
-                        IterationName = iterationName,
-                        FieldName = part.Name,
+                        PageName = pageName,
+                        File = fileField,
                         OriginalFileName = part.FileName,
-                        SetPath = value => fileField.Path = value
                     });
                 }
                 else
@@ -285,10 +292,11 @@ namespace LPS.UI.Core.Recording
     /// <summary>A captured multipart file part whose bytes are not available; the user supplies its path.</summary>
     internal sealed class PendingFileUpload
     {
-        public string IterationName { get; init; } = string.Empty;
-        public string FieldName { get; init; } = string.Empty;
+        public string PageName { get; init; } = string.Empty;
+        public required FileFieldDto File { get; init; }
+        public string FieldName => File.Name;
         public string OriginalFileName { get; init; } = string.Empty;
-        public Action<string> SetPath { get; init; } = _ => { };
+        public void SetPath(string path) => File.Path = path;
     }
 
     /// <summary>Load-shape values a user can pass to `lps record` so the generated plan starts with their numbers.</summary>

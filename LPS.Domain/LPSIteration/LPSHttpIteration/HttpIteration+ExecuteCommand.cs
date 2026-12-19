@@ -1,5 +1,6 @@
 ﻿using LPS.Domain.Common.Interfaces;
 using LPS.Domain.Domain.Common.Enums;
+using LPS.Domain.Domain.Common.Extensions;
 using LPS.Domain.Domain.Common.Interfaces;
 using LPS.Domain.LPSRun.IterationMode;
 using System;
@@ -56,28 +57,6 @@ namespace LPS.Domain
                     _executionStatus = CommandExecutionStatus.Cancelled;
             }
 
-            private async Task RunBeforeExpressionsAsync(HttpIteration entity, CancellationToken token)
-            {
-                if (entity.Before == null || entity.Before.Count == 0)
-                    return;
-
-                foreach (var expression in entity.Before)
-                {
-                    await entity._ifEvaluator.RunAsync(expression, _httpClientService.SessionId, token);
-                }
-            }
-
-            private async Task RunAfterExpressionsAsync(HttpIteration entity, CancellationToken token)
-            {
-                if (entity.After == null || entity.After.Count == 0)
-                    return;
-
-                foreach (var expression in entity.After)
-                {
-                    await entity._ifEvaluator.RunAsync(expression, _httpClientService.SessionId, token);
-                }
-            }
-
             public async Task ExecuteAsync(HttpIteration entity, CancellationToken token)
             {
                 if (entity == null)
@@ -92,7 +71,7 @@ namespace LPS.Domain
                 entity._iterationStatusMonitor = _iterationStatusMonitor;
                 try
                 {
-                    await RunBeforeExpressionsAsync(entity, token);
+                    await entity._ifEvaluator.RunExpressionsAsync(entity.Before, _httpClientService.SessionId, token);
 
                     if (await entity._ifEvaluator.EvaluateAsync(entity.SkipIf, _httpClientService.SessionId, token))
                     {
@@ -102,7 +81,7 @@ namespace LPS.Domain
                     }
                     _executionStatus = CommandExecutionStatus.Ongoing;
                     await entity.ExecuteAsync(this, token);
-                    await RunAfterExpressionsAsync(entity, token);
+                    await entity._ifEvaluator.RunExpressionsAsync(entity.After, _httpClientService.SessionId, token);
                     _executionStatus = CommandExecutionStatus.Completed;
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)

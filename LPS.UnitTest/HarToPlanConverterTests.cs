@@ -45,7 +45,7 @@ namespace LPS.UnitTest
                 new HarPostParam { Name = "avatar", FileName = "me.png", ContentType = "image/png" });
 
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P");
-            var payload = result.Plan.Rounds[0].Iterations[0].HttpRequest.Payload;
+            var payload = result.Plan.Rounds[0].Iterations[0].HttpRequests[0].Payload;
 
             Assert.Equal(Payload.PayloadType.Multipart, payload.Type);
 
@@ -69,7 +69,7 @@ namespace LPS.UnitTest
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P");
             result.FileUploads[0].SetPath("C:/data/real.pdf");
 
-            var file = result.Plan.Rounds[0].Iterations[0].HttpRequest.Payload.Multipart.Files[0];
+            var file = result.Plan.Rounds[0].Iterations[0].HttpRequests[0].Payload.Multipart.Files[0];
             Assert.Equal("C:/data/real.pdf", file.Path);
         }
 
@@ -101,7 +101,7 @@ namespace LPS.UnitTest
             };
 
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P");
-            var payload = result.Plan.Rounds[0].Iterations[0].HttpRequest.Payload;
+            var payload = result.Plan.Rounds[0].Iterations[0].HttpRequests[0].Payload;
 
             Assert.Equal(Payload.PayloadType.Raw, payload.Type);
             Assert.Equal("{\"user\":\"a\"}", payload.Raw);
@@ -173,7 +173,7 @@ namespace LPS.UnitTest
         [InlineData("https://api.example.com/products", "GET_products")]
         [InlineData("https://api.example.com/api/v1/orders/7", "GET_orders_7")]
         [InlineData("https://api.example.com/", "GET_api_example_com")]
-        public void Convert_IterationName_IncludesParentSegment(string url, string expectedName)
+        public void Convert_PageName_IncludesParentSegment(string url, string expectedName)
         {
             var har = new HarRoot
             {
@@ -192,11 +192,11 @@ namespace LPS.UnitTest
 
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P");
 
-            Assert.Equal(expectedName, result.Plan.Rounds[0].Iterations[0].Name);
+            Assert.Equal(expectedName, result.Plan.Rounds[0].Iterations[0].HttpRequests[0].Name);
         }
 
         [Fact]
-        public void Convert_ThinkTime_SetsStartupDelayFromIdleGap()
+        public void Convert_ThinkTime_SetsPageDelayFromIdleGap()
         {
             var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
             var har = new HarRoot
@@ -224,11 +224,11 @@ namespace LPS.UnitTest
             };
 
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P", new RecordPlanOptions { ThinkTime = true });
-            var iterations = result.Plan.Rounds[0].Iterations;
-
-            // Second step's gap = 1200 - (0 + 200) = 1000ms; first step keeps no delay.
-            Assert.True(string.IsNullOrEmpty(iterations[0].StartupDelay));
-            Assert.Equal("1000", iterations[1].StartupDelay);
+            var iteration = Assert.Single(result.Plan.Rounds[0].Iterations);
+            Assert.Null(iteration.HttpRequest);
+            Assert.True(string.IsNullOrEmpty(iteration.StartupDelay));
+            Assert.True(string.IsNullOrEmpty(iteration.HttpRequests[0].ThinkTime));
+            Assert.Equal("1000", iteration.HttpRequests[1].ThinkTime);
         }
 
         [Fact]
@@ -249,11 +249,11 @@ namespace LPS.UnitTest
 
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P", new RecordPlanOptions { ThinkTime = true, MaxThinkTime = 5000 });
 
-            Assert.Equal("5000", result.Plan.Rounds[0].Iterations[1].StartupDelay);
+            Assert.Equal("5000", result.Plan.Rounds[0].Iterations[0].HttpRequests[1].ThinkTime);
         }
 
         [Fact]
-        public void Convert_WithoutThinkTime_LeavesStartupDelayUnset()
+        public void Convert_WithoutThinkTime_LeavesPageDelaysUnset()
         {
             var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
             var har = new HarRoot
@@ -270,7 +270,63 @@ namespace LPS.UnitTest
 
             var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P");
 
-            Assert.True(string.IsNullOrEmpty(result.Plan.Rounds[0].Iterations[1].StartupDelay));
+            var iteration = Assert.Single(result.Plan.Rounds[0].Iterations);
+            Assert.All(iteration.HttpRequests, page => Assert.True(string.IsNullOrEmpty(page.ThinkTime)));
+            Assert.True(string.IsNullOrEmpty(iteration.StartupDelay));
+        }
+
+        [Fact]
+        public void Convert_PagesKeepRecordedOrderAndRepeatedRequestsInOneJourney()
+        {
+            var start = DateTimeOffset.UtcNow;
+            HarEntry entry(string path, int offset) => new()
+            {
+                ResourceType = "fetch", StartedDateTime = start.AddMilliseconds(offset), Time = 100,
+                Request = new() { Method = "GET", Url = $"https://api.example.com/{path}" }
+            };
+            var har = new HarRoot
+            {
+                Log = new() { Entries = [entry("a", 2000), entry("a", 0), entry("b", 1000)] }
+            };
+            var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P",
+                new RecordPlanOptions { RequestCount = "3", ThinkTime = true });
+            var journey = Assert.Single(Assert.Single(result.Plan.Rounds).Iterations);
+
+            Assert.Null(journey.HttpRequest);
+            Assert.Equal("3", journey.RequestCount);
+            Assert.Equal(new[] { "https://api.example.com/a", "https://api.example.com/b", "https://api.example.com/a" },
+                journey.HttpRequests.Select(page => page.URL));
+            Assert.Equal(3, journey.HttpRequests.Select(page => page.Name).Distinct().Count());
+            Assert.Equal(new[] { null, "900", "900" }, journey.HttpRequests.Select(page => page.ThinkTime));
+        }
+
+        [Theory]
+        [InlineData(0, "0")]
+        [InlineData(100, "0")]
+        [InlineData(1000, "900")]
+        [InlineData(3000000000L, "2147483647")]
+        public void Convert_PageThinkTimeUsesPreviousKeptResponseAndStaysWithinSupportedRange(long offset, string? expected)
+        {
+            var start = DateTimeOffset.UtcNow;
+            var har = new HarRoot
+            {
+                Log = new()
+                {
+                    Entries =
+                    [
+                        new() { ResourceType = "fetch", StartedDateTime = start, Time = 200,
+                            Request = new() { Method = "GET", Url = "https://api.example.com/first" } },
+                        new() { ResourceType = "fetch", StartedDateTime = start.AddMilliseconds(10), Time = 300,
+                            Request = new() { Method = "GET", Url = "https://ignored.example.com/resource" } },
+                        new() { ResourceType = "fetch", StartedDateTime = start.AddMilliseconds(offset + 100), Time = 0,
+                            Request = new() { Method = "GET", Url = "https://api.example.com/last" } }
+                    ]
+                }
+            };
+            var result = new HarToPlanConverter().Convert(har,
+                new CaptureFilter(onlyHosts: ["api.example.com"]), "P", new RecordPlanOptions { ThinkTime = true });
+
+            Assert.Equal(expected, result.Plan.Rounds[0].Iterations[0].HttpRequests[1].ThinkTime);
         }
 
         private static HarRoot HarWithHeaders(params (string Name, string Value)[] headers)
@@ -309,7 +365,7 @@ namespace LPS.UnitTest
             // "sec-fetch-*" = prefix; "sec-ch-ua" = exact (must NOT drop sec-ch-ua-mobile); "cookie" = exact.
             var filter = new CaptureFilter(ignoreHeaders: new[] { "sec-fetch-*", "sec-ch-ua", "cookie" });
             var headers = new HarToPlanConverter().Convert(har, filter, "P")
-                .Plan.Rounds[0].Iterations[0].HttpRequest.HttpHeaders;
+                .Plan.Rounds[0].Iterations[0].HttpRequests[0].HttpHeaders;
 
             Assert.True(headers.ContainsKey("accept"));
             Assert.False(headers.ContainsKey("sec-fetch-dest"));    // prefix match
@@ -332,7 +388,7 @@ namespace LPS.UnitTest
 
             var filter = new CaptureFilter(minimalHeaders: true);
             var headers = new HarToPlanConverter().Convert(har, filter, "P")
-                .Plan.Rounds[0].Iterations[0].HttpRequest.HttpHeaders;
+                .Plan.Rounds[0].Iterations[0].HttpRequests[0].HttpHeaders;
 
             Assert.True(headers.ContainsKey("accept"));
             Assert.True(headers.ContainsKey("user-agent"));

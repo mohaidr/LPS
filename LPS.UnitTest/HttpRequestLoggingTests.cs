@@ -169,8 +169,10 @@ public class HttpRequestLoggingTests
         Assert.DoesNotContain(logs, value => value.Contains("Response received"));
     }
 
-    [Fact]
-    public async Task OrderedRequests_KeepHooksSkipsAndRetriesInOrderWithCorrelatedAttemptLogs()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrderedRequests_KeepExpressionsSkipsAndRetriesInOrderWithCorrelatedAttemptLogs(bool skipIteration)
     {
         var logs = new List<string>();
         var timeline = new List<string>();
@@ -206,16 +208,23 @@ public class HttpRequestLoggingTests
         }));
         using var client = CreateClient(logger, transport, builder.Object, false);
         var skipped = new Mock<ISkippedRequestReporter>();
-        var command = new HttpRequest.ExecuteCommand(client, skipped.Object, logger,
-            Mock.Of<IWatchdog>(), operation, expressions.Object);
         var iteration = new HttpIteration(new HttpIteration.SetupCommand
         {
-            Name = "Sequence", Mode = LPS.Domain.Domain.Common.Enums.IterationMode.R, RequestCount = 1
+            Name = "Sequence", Mode = LPS.Domain.Domain.Common.Enums.IterationMode.R, RequestCount = 1,
+            Before = ["iteration-before"], After = ["iteration-after"], SkipIf = skipIteration ? "skip" : null
         }, expressions.Object, logger, operation);
         iteration.SetHttpRequests(requests, "https://echo.example");
-        var mode = new OrderedRequestMode(iteration, command, Mock.Of<IIterationStatusMonitor>(), Mock.Of<IMetricsDataMonitor>());
-        Assert.Equal(1, await mode.ExecuteAsync(CancellationToken.None));
-        Assert.Equal(new[] { "first-before", "/first", "/first", "first-after", "second-before", "/second", "second-after" }, timeline);
+        var command = new HttpIteration.ExecuteCommand(client, logger, Mock.Of<IWatchdog>(), operation,
+            skipped.Object, Mock.Of<IMetricsDataMonitor>(), Mock.Of<IIterationStatusMonitor>());
+        await command.ExecuteAsync(iteration, CancellationToken.None);
+        if (skipIteration)
+        {
+            Assert.Equal(LPS.Domain.Domain.Common.Enums.CommandExecutionStatus.Skipped, command.Status);
+            Assert.Equal(new[] { "iteration-before" }, timeline);
+            return;
+        }
+        Assert.Equal(LPS.Domain.Domain.Common.Enums.CommandExecutionStatus.Completed, command.Status);
+        Assert.Equal(new[] { "iteration-before", "first-before", "/first", "/first", "first-after", "second-before", "/second", "second-after", "iteration-after" }, timeline);
         var details = logs.Where(log => log.Contains("Resolved request details")).ToArray();
         Assert.Equal(3, details.Length);
         Assert.Contains("Request: 'First' - Attempt: 1", details[0]);

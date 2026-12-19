@@ -12,6 +12,7 @@ using LPS.Infrastructure.Common;
 using LPS.UI.Common;
 using LPS.UI.Common.DTOs;
 using LPS.UI.Common.Extensions;
+using LPS.UI.Core.BuildServices.LPSIteration;
 using LPS.UI.Core.LPSValidators;
 using LPS.UI.Core.Recording;
 using LPS.UI.Core.Recording.Har;
@@ -192,13 +193,6 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                         maxThinkTime = mtt;
 
                     var runInParallel = parse.GetValueForOption(LPSRecordCommandOptions.RunInParallelOption);
-                    if (thinkTime && runInParallel)
-                    {
-                        _logger.Log(_runtimeOperationIdProvider.OperationId,
-                            "--think-time sets a per-step startupDelay, which paces a sequential journey; with --run-in-parallel the steps start together, so it acts as a fixed offset instead.",
-                            LPSLoggingLevel.Warning);
-                    }
-
                     var shape = new RecordPlanOptions
                     {
                         RoundName = roundName,
@@ -218,8 +212,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var newRound = conversion.Plan.Rounds[0];
 
                     var capturedCount = har?.Log?.Entries?.Count ?? 0;
-                    var iterationCount = newRound.Iterations?.Count ?? 0;
-                    if (iterationCount == 0)
+                    var requestCount = newRound.Iterations?.Sum(iteration => iteration.Requests.Count()) ?? 0;
+                    if (requestCount == 0)
                     {
                         _logger.Log(_runtimeOperationIdProvider.OperationId,
                             $"Captured {capturedCount} request(s) but 0 remained after filtering — nothing was written. Check your --only-host / --ignore-* filters.",
@@ -240,7 +234,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     if (!mergeMode)
                     {
                         planToSave = conversion.Plan;
-                        summary = $"Recorded {iterationCount} request(s) into '{output}'.";
+                        summary = $"Recorded {requestCount} request(s) as an ordered journey into '{output}'.";
                     }
                     else if (update)
                     {
@@ -252,7 +246,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                                 "Round-level options (--number-of-clients / --arrival-delay / --run-in-parallel) were ignored in --update mode.",
                                 LPSLoggingLevel.Warning);
                         }
-                        summary = $"Updated {updated} and added {added} iteration(s) in '{output}'.";
+                        summary = $"Updated {updated} and added {added} request(s) in '{output}'.";
                     }
                     else
                     {
@@ -269,13 +263,13 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                                     $"Round-level options (--number-of-clients / --arrival-delay / --run-in-parallel) were ignored — the requests were added to the existing round '{target.Name}', which keeps its own settings.",
                                     LPSLoggingLevel.Warning);
                             }
-                            summary = $"Appended {iterationCount} request(s) to round '{target.Name}' in '{output}'.";
+                            summary = $"Appended a journey with {requestCount} request(s) to round '{target.Name}' in '{output}'.";
                         }
                         else
                         {
                             newRound.Name = UniqueRoundName(roundName, planToSave);
                             planToSave.Rounds.Add(newRound);
-                            summary = $"Appended a new round '{newRound.Name}' with {iterationCount} request(s) to '{output}'.";
+                            summary = $"Appended a new round '{newRound.Name}' with {requestCount} request(s) to '{output}'.";
                         }
                     }
 
@@ -320,7 +314,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             Console.WriteLine($"{uploads.Count} file upload(s) were captured. Enter a local path for each (blank keeps the placeholder):");
             foreach (var upload in uploads)
             {
-                Console.Write($"  [{upload.IterationName}] field '{upload.FieldName}' (was '{upload.OriginalFileName}'): ");
+                Console.Write($"  [{upload.PageName}] field '{upload.FieldName}' (was '{upload.OriginalFileName}'): ");
                 string? input;
                 try { input = Console.ReadLine(); }
                 catch { input = null; }
@@ -338,7 +332,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             foreach (var upload in uploads)
             {
                 _logger.Log(_runtimeOperationIdProvider.OperationId,
-                    $"  - iteration '{upload.IterationName}', field '{upload.FieldName}' (was '{upload.OriginalFileName}')",
+                    $"  - page '{upload.PageName}', field '{upload.FieldName}' (was '{upload.OriginalFileName}')",
                     LPSLoggingLevel.Warning);
             }
         }
@@ -371,22 +365,23 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             }
         }
 
-        // --update: upsert each recorded iteration into the plan by request identity (method + URL + body).
-        // A match refreshes the existing request in place (keeping its name/tuning); anything new is added to the target round.
+        // Match requests across both supported iteration formats without changing their positions.
         internal static (int updated, int added) UpsertIterations(
             PlanDto plan, string targetRoundName, List<HttpIterationDto> newIterations)
         {
             plan.Rounds ??= new List<RoundDto>();
 
-            // Index every existing iteration in the plan by request identity.
-            var index = new Dictionary<string, HttpIterationDto>(StringComparer.Ordinal);
+            var index = new Dictionary<string, (HttpIterationDto Iteration, int? Page)>(StringComparer.Ordinal);
             foreach (var round in plan.Rounds)
             {
                 if (round.Iterations is null)
                     continue;
                 foreach (var iteration in round.Iterations)
-                    if (iteration.HttpRequests == null)
-                        index[RequestKey(iteration)] = iteration;
+                {
+                    var requests = IterationRequests.Resolve(iteration, round.BaseUrl);
+                    for (var page = 0; page < requests.Count; page++)
+                        index[RequestKey(requests[page])] = (iteration, iteration.HttpRequests == null ? null : page);
+                }
             }
 
             var targetRound = plan.Rounds
@@ -397,29 +392,56 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             var added = 0;
             foreach (var incoming in newIterations)
             {
-                var key = RequestKey(incoming);
-                if (index.TryGetValue(key, out var existing))
+                var resolved = IterationRequests.Resolve(incoming, null);
+                var recorded = incoming.Requests.Select((request, page) => (Request: request, Key: RequestKey(resolved[page]))).ToList();
+                var sequence = incoming.HttpRequests != null;
+                if (sequence)
+                    incoming.HttpRequests = new List<HttpRequestDto>();
+                var appended = false;
+                foreach (var (request, key) in recorded)
                 {
-                    // Same request already in the plan: refresh what we captured, keep the user's tuning/name.
-                    existing.HttpRequest = incoming.HttpRequest;
-                    updated++;
-                }
-                else
-                {
-                    if (targetRound is null)
+                    if (index.TryGetValue(key, out var existing))
                     {
-                        targetRound = new RoundDto { Name = targetRoundName };
-                        plan.Rounds.Add(targetRound);
+                        if (existing.Page is int page)
+                        {
+                            var current = existing.Iteration.HttpRequests![page];
+                            current.URL = request.URL;
+                            current.HttpMethod = request.HttpMethod;
+                            current.HttpHeaders = request.HttpHeaders;
+                            current.Payload = request.Payload;
+                            if (request.ThinkTime != null)
+                                current.ThinkTime = request.ThinkTime;
+                        }
+                        else
+                        {
+                            existing.Iteration.HttpRequest = request;
+                        }
+                        updated++;
+                        continue;
                     }
-                    targetRound.Iterations ??= new List<HttpIterationDto>();
-                    usedNames ??= new HashSet<string>(
-                        targetRound.Iterations.Select(i => i.Name ?? string.Empty),
-                        StringComparer.OrdinalIgnoreCase);
-
-                    incoming.Name = UniqueName(
-                        string.IsNullOrWhiteSpace(incoming.Name) ? "request" : incoming.Name, usedNames);
-                    targetRound.Iterations.Add(incoming);
-                    index[key] = incoming;
+                    if (!appended)
+                    {
+                        if (targetRound is null)
+                        {
+                            targetRound = new RoundDto { Name = targetRoundName };
+                            plan.Rounds.Add(targetRound);
+                        }
+                        targetRound.Iterations ??= new List<HttpIterationDto>();
+                        usedNames ??= new HashSet<string>(
+                            targetRound.Iterations.Select(i => i.Name ?? string.Empty),
+                            StringComparer.OrdinalIgnoreCase);
+                        incoming.Name = UniqueName(
+                            string.IsNullOrWhiteSpace(incoming.Name) ? "request" : incoming.Name, usedNames);
+                        targetRound.Iterations.Add(incoming);
+                        appended = true;
+                    }
+                    int? position = null;
+                    if (sequence)
+                    {
+                        position = incoming.HttpRequests!.Count;
+                        incoming.HttpRequests.Add(request);
+                    }
+                    index[key] = (incoming, position);
                     added++;
                 }
             }
@@ -427,9 +449,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             return (updated, added);
         }
 
-        private static string RequestKey(HttpIterationDto iteration)
+        private static string RequestKey(HttpRequestDto request)
         {
-            var request = iteration.HttpRequest;
             var method = (request?.HttpMethod ?? string.Empty).ToUpperInvariant();
             var url = request?.URL ?? string.Empty;
             return $"{method} {url} {PayloadSignature(request)}";
