@@ -7,6 +7,7 @@
 # Build outputs (never commit)
 **/bin/
 **/obj/
+/artifacts/
 netcoreapp3.1
 net6.0
 obj
@@ -96,3 +97,14 @@ examples
 *.md
 !/.github/skills/**/*.md
 /lps-docs
+
+# Local logs, test data, and diagnostic output
+/logs/
+/data/users.csv
+/build_release.log
+/test_release.log
+/LPS/build.log
+/LPS/test.log
+/LPS.UnitTest/TestResults/DomainValidator_HttpRequest.trx
+/LPS/dump-analysis/
+/LPS/dump-analysis/*.dmp
