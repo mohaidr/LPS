@@ -1943,7 +1943,8 @@ public class WorkspaceServiceTests : IDisposable
         var request = new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET",
-            ThinkTime = skip ? int.MaxValue.ToString() : null
+            ThinkTime = skip ? int.MaxValue.ToString() : null,
+            ClientCertificatePath = skip ? "${MissingPreviewCertificate}" : null
         };
         IReadOnlyList<WorkspaceRequestResult> results;
         if (sequence)
@@ -1981,9 +1982,10 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Expressions_TransportFailureRunsAfterButCancellationDoesNot(bool cancel)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task Expressions_TransportFailureRunsAfterButCancellationDoesNot(bool cancel, bool timeout)
     {
         using var cancellation = new CancellationTokenSource();
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
@@ -1995,6 +1997,7 @@ public class WorkspaceServiceTests : IDisposable
                     cancellation.Cancel();
                     token.ThrowIfCancellationRequested();
                 }
+                if (timeout) throw new TaskCanceledException("Test request timeout.");
                 throw new HttpRequestException("Test transport failure.");
             });
         var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
@@ -2006,6 +2009,8 @@ public class WorkspaceServiceTests : IDisposable
 
         if (cancel)
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
+        else if (timeout)
+            await Assert.ThrowsAsync<TimeoutException>(() => send);
         else
             await Assert.ThrowsAsync<HttpRequestException>(() => send);
         Assert.Equal(!cancel, diagnostics.Invocations.Any(invocation => invocation.Method.Name == "Log"

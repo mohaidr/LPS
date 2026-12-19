@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
+using LPS.Domain.Domain.Common.Enums;
 using LPS.Domain.Domain.Common.Interfaces;
 using LPS.Domain.LPSRun.IterationMode;
 using LPS.Domain.LPSRequest.LPSHttpRequest;
@@ -233,6 +234,199 @@ public class HttpRequestLoggingTests
         Assert.Contains(logs, log => log.Contains("Request: 'Skipped'") && log.Contains("No request sent."));
         Assert.DoesNotContain(details, log => log.Contains("'Skipped'"));
         skipped.Verify(value => value.ReportSkippedRequestAsync(requests[0].Id, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RequestLifecycle_RetriesTransportFailuresAndRunsAfterOnce(bool runtime, bool recover)
+    {
+        var logs = new List<string>();
+        var timeline = new List<string>();
+        var logger = CreateLogger(logs);
+        var operation = Mock.Of<IRuntimeOperationIdProvider>();
+        var failure = new HttpRequestException("Final transport failure.");
+        var evaluator = new Mock<IExpressionEvaluator>();
+        evaluator.Setup(value => value.RunAsync(It.IsAny<string>(), "session", It.IsAny<CancellationToken>()))
+            .Callback<string, string, CancellationToken>((expression, _, _) => timeline.Add(expression))
+            .Returns(Task.CompletedTask);
+        evaluator.Setup(value => value.EvaluateAsync(It.IsAny<string>(), "session", It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string condition, string _, CancellationToken _) =>
+            {
+                if (condition is "stop" or "retry") timeline.Add(condition);
+                return condition == "retry";
+            });
+        var request = new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.test/page?one=1"), HttpMethod = "GET",
+            Before = ["before"], After = ["after"],
+            Retry = new RetryPolicy { If = "retry", StopIf = "stop", MaxRetries = 1, DelayInMs = 1 }
+        }, logger, operation);
+        var response = new HttpResponse(new HttpResponse.SetupCommand
+        {
+            HttpRequestId = request.Id, StatusCode = HttpStatusCode.OK, IsSuccessStatusCode = true,
+            LocationToResponse = ""
+        }, logger, operation);
+        var client = new Mock<IRequestAttemptClientService<HttpRequest, HttpResponse>>();
+        client.SetupGet(value => value.SessionId).Returns("session");
+        client.Setup(value => value.SendAsync(request, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns<HttpRequest, int, CancellationToken>((_, attempt, _) =>
+            {
+                timeline.Add($"attempt-{attempt}");
+                return recover && attempt == 2 ? Task.FromResult(response) : Task.FromException<HttpResponse>(failure);
+            });
+        if (runtime)
+        {
+            var watchdog = new Mock<IWatchdog>();
+            var command = new HttpRequest.ExecuteCommand(client.Object, Mock.Of<ISkippedRequestReporter>(),
+                logger, watchdog.Object, operation, evaluator.Object);
+
+            await command.ExecuteAsync(request, CancellationToken.None);
+
+            Assert.Equal(recover ? CommandExecutionStatus.Completed : CommandExecutionStatus.Failed, command.Status);
+            watchdog.Verify(value => value.BalanceAsync("example.test", It.IsAny<CancellationToken>()), Times.Exactly(2));
+            if (!recover) Assert.Contains(logs, message => message.Contains(failure.Message));
+        }
+        else
+        {
+            var executor = new HttpRequest.Executor(evaluator.Object, logger, operation);
+            var execution = executor.ExecuteAsync(request, "session",
+                (attempt, token) => client.Object.SendAsync(request, attempt, token), CancellationToken.None);
+            if (recover)
+                Assert.Equal(CommandExecutionStatus.Completed, await execution);
+            else
+                Assert.Same(failure, await Assert.ThrowsAsync<HttpRequestException>(() => execution));
+        }
+
+        Assert.Equal(!recover, request.HasFailed);
+        Assert.Equal(new[] { "before", "attempt-1", "stop", "retry", "attempt-2", "stop", "retry", "after" }, timeline);
+        client.Verify(value => value.SendAsync(request, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RequestLifecycle_StopIfTakesPrecedenceOverRetryIf()
+    {
+        var logger = CreateLogger([]);
+        var operation = Mock.Of<IRuntimeOperationIdProvider>();
+        var evaluator = new Mock<IExpressionEvaluator>();
+        evaluator.Setup(value => value.EvaluateAsync("stop", "session", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var request = new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.test"), HttpMethod = "GET", After = ["after"],
+            Retry = new RetryPolicy { If = "retry", StopIf = "stop", MaxRetries = 2, DelayInMs = 1 }
+        }, logger, operation);
+        var response = new HttpResponse(new HttpResponse.SetupCommand
+        {
+            HttpRequestId = request.Id, StatusCode = HttpStatusCode.ServiceUnavailable,
+            IsSuccessStatusCode = false, LocationToResponse = ""
+        }, logger, operation);
+        var attempts = 0;
+
+        var status = await new HttpRequest.Executor(evaluator.Object, logger, operation).ExecuteAsync(
+            request, "session", (_, _) => { attempts++; return Task.FromResult(response); }, CancellationToken.None);
+
+        Assert.Equal(CommandExecutionStatus.Failed, status);
+        Assert.Equal(1, attempts);
+        evaluator.Verify(value => value.EvaluateAsync("retry", It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        evaluator.Verify(value => value.RunAsync("after", "session", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("before")]
+    [InlineData("skip")]
+    [InlineData("retry")]
+    public async Task RequestLifecycle_EvaluationFailureDoesNotRunAfter(string stage)
+    {
+        var logger = CreateLogger([]);
+        var operation = Mock.Of<IRuntimeOperationIdProvider>();
+        var failure = new InvalidOperationException("Expression failed.");
+        var evaluator = new Mock<IExpressionEvaluator>();
+        if (stage == "before")
+            evaluator.Setup(value => value.RunAsync("before", "session", It.IsAny<CancellationToken>())).ThrowsAsync(failure);
+        else
+            evaluator.Setup(value => value.EvaluateAsync(stage, "session", It.IsAny<CancellationToken>())).ThrowsAsync(failure);
+        var request = new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.test"), HttpMethod = "GET",
+            Before = ["before"], SkipIf = "skip", After = ["after"],
+            Retry = new RetryPolicy { If = "retry", MaxRetries = 1, DelayInMs = 1 }
+        }, logger, operation);
+        var attempts = 0;
+        var response = new HttpResponse(new HttpResponse.SetupCommand
+        {
+            HttpRequestId = request.Id, StatusCode = HttpStatusCode.OK, IsSuccessStatusCode = true,
+            LocationToResponse = ""
+        }, logger, operation);
+
+        var execution = new HttpRequest.Executor(evaluator.Object, logger, operation).ExecuteAsync(
+            request, "session", (_, _) => { attempts++; return Task.FromResult(response); }, CancellationToken.None);
+
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => execution));
+        Assert.Equal(stage == "retry" ? 1 : 0, attempts);
+        evaluator.Verify(value => value.RunAsync("after", It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RequestLifecycle_CancellingRetryDelayStopsAttemptsAndAfter()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var logger = new Mock<LPS.Domain.Common.Interfaces.ILogger>();
+        logger.Setup(value => value.LogAsync(It.IsAny<string>(), It.IsAny<string>(),
+                LPSLoggingLevel.Warning, It.IsAny<CancellationToken>()))
+            .Callback(() => cancellation.Cancel()).Returns(Task.CompletedTask);
+        var operation = Mock.Of<IRuntimeOperationIdProvider>();
+        var evaluator = new Mock<IExpressionEvaluator>();
+        evaluator.Setup(value => value.EvaluateAsync("true", "session", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var request = new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.test"), HttpMethod = "GET", After = ["after"],
+            Retry = new RetryPolicy { MaxRetries = 2, DelayInMs = int.MaxValue }
+        }, logger.Object, operation);
+        var attempts = 0;
+        var failure = new HttpRequestException("Transport failed.");
+
+        var execution = new HttpRequest.Executor(evaluator.Object, logger.Object, operation).ExecuteAsync(
+            request, "session", (_, _) => { attempts++; return Task.FromException<HttpResponse>(failure); }, cancellation.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+        Assert.Equal(1, attempts);
+        evaluator.Verify(value => value.RunAsync("after", It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RequestLifecycle_CancellationAtEvaluationBoundariesIsNotReportedAsCompletion(bool cancelInAfter)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var logger = CreateLogger([]);
+        var operation = Mock.Of<IRuntimeOperationIdProvider>();
+        var evaluator = new Mock<IExpressionEvaluator>();
+        if (cancelInAfter)
+            evaluator.Setup(value => value.RunAsync("after", "session", It.IsAny<CancellationToken>()))
+                .Callback(() => cancellation.Cancel()).Returns(Task.CompletedTask);
+        else
+            evaluator.Setup(value => value.EvaluateAsync("retry", "session", It.IsAny<CancellationToken>()))
+                .Callback(() => cancellation.Cancel()).ReturnsAsync(false);
+        var request = new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL("https://example.test"), HttpMethod = "GET", After = ["after"],
+            Retry = new RetryPolicy { If = "retry", MaxRetries = 1, DelayInMs = 1 }
+        }, logger, operation);
+        var response = new HttpResponse(new HttpResponse.SetupCommand
+        {
+            HttpRequestId = request.Id, StatusCode = HttpStatusCode.OK, IsSuccessStatusCode = true,
+            LocationToResponse = ""
+        }, logger, operation);
+
+        var execution = new HttpRequest.Executor(evaluator.Object, logger, operation).ExecuteAsync(
+            request, "session", (_, _) => Task.FromResult(response), cancellation.Token);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution);
+        evaluator.Verify(value => value.RunAsync("after", It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Exactly(cancelInAfter ? 1 : 0));
     }
 
     private static LPS.Domain.Common.Interfaces.ILogger CreateLogger(List<string> logs, bool verbose = true)

@@ -7,6 +7,7 @@ using FluentValidation;
 using FluentValidation.Results;
 using LPS.AutoMapper;
 using LPS.Domain.Common.Interfaces;
+using LPS.Domain.Domain.Common.Enums;
 using LPS.Domain.Domain.Common.Extensions;
 using LPS.Domain.Domain.Common.Interfaces;
 using LPS.Domain.LPSFlow.LPSHandlers;
@@ -118,6 +119,7 @@ public sealed class WorkspaceRequestService(
         using var provider = services.BuildServiceProvider();
         var resolver = provider.GetRequiredService<IPlaceholderResolverService>();
         var evaluator = provider.GetRequiredService<IExpressionEvaluator>();
+        var executor = new DomainRequest.Executor(evaluator, logger, operation);
         var factory = new VariableFactory(resolver, logger, operation);
         foreach (var (definition, path) in definitions)
         {
@@ -188,27 +190,17 @@ public sealed class WorkspaceRequestService(
                     copy.DownloadHtmlEmbeddedResources = "false";
                     var request = BuildRequest(copy, sequenceUrl, mapper, logger, operation);
                     ValidatePreviewRequest(request);
-                    await evaluator.RunExpressionsAsync(request.Before, engine.SessionId, token);
-
-                    if (await evaluator.EvaluateAsync(request.SkipIf, engine.SessionId, token))
-                    {
-                        token.ThrowIfCancellationRequested();
-                        results.Add(SkippedResult($"Request skipped because skipIf '{request.SkipIf}' evaluated to true. No request was sent."));
-                        continue;
-                    }
-                    token.ThrowIfCancellationRequested();
-                    HttpResponsePreview preview;
-                    double elapsed;
-                    try
+                    HttpResponsePreview? preview = null;
+                    double elapsed = 0;
+                    var status = await executor.ExecuteAsync(request, engine.SessionId, async (_, cancellation) =>
                     {
                         using var certificate = LoadCertificate(request);
                         using var certificateClient = certificate == null ? null
                             : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
-                        await request.ApplyThinkTimeAsync(token);
                         var started = Stopwatch.GetTimestamp();
                         try
                         {
-                            preview = await engine.SendAsync(request, MaximumBodyBytes, token, certificateClient);
+                            preview = await engine.SendAsync(request, MaximumBodyBytes, cancellation, certificateClient);
                         }
                         catch (Exception exception) when (exception is NotSupportedException or ArgumentException)
                         {
@@ -227,18 +219,21 @@ public sealed class WorkspaceRequestService(
                             }
                             throw new ArgumentException(message, exception);
                         }
-                        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
                         {
                             throw new TimeoutException("The API request timed out.");
                         }
                         elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-                    }
-                    finally
+                        return preview.Response;
+                    }, token);
+                    if (status == CommandExecutionStatus.Skipped)
                     {
-                        if (!token.IsCancellationRequested)
-                            await evaluator.RunExpressionsAsync(request.After, engine.SessionId, token);
+                        results.Add(SkippedResult($"Request skipped because skipIf '{request.SkipIf}' evaluated to true. No request was sent."));
+                        continue;
                     }
                     token.ThrowIfCancellationRequested();
+                    if (preview == null)
+                        throw new InvalidOperationException("The executed request did not produce a preview response.");
                     results.Add(await FormatPreviewAsync(preview, elapsed, token));
                 }
             }
