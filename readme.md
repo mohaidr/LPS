@@ -10,6 +10,12 @@ Welcome to the **LPS Tool** – your ultimate companion for **Load**, **Performa
 - 📊 Helps evaluate system **scalability**, **endurance**, and **resilience**
 - ⚙️ Empowers developers and QA engineers with powerful testing scenarios
 
+### New in LPS 3.0.7.3
+
+Build multi-request user journeys with ordered pages, edit and test them in the
+updated Workspace, and inspect what each request sends and receives.
+See the [v3.0.7.3 release notes](https://github.com/mohaidr/LPS/releases/tag/v3.0.7.3) for highlights and upgrade notes.
+
 ---
 
 # 💻 Installation Guide
@@ -24,8 +30,9 @@ You can now install the **LPS Tool** directly from **NuGet** as a global .NET CL
 dotnet tool install --global lps
 ```
 
-✅ **Requirements:**  
-Make sure you have [.NET 8 SDK or Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) installed on your machine.
+✅ **Requirement:**
+
+Install the [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) before installing LPS as a global tool.
 
 After installation, you can run LPS from anywhere using:
 
@@ -39,32 +46,7 @@ lps --version
 
 ---
 
-## Local Web Workspace
-
-```bash
-lps ui
-```
-
-Console-based failure diagnostics use standard error (`stderr`); normal status
-messages use standard output (`stdout`). The workspace Logs tab captures both
-streams from the runner process.
-
-The runtime API's `GET /api/iterations` includes configured request retry policies,
-including conditions, retry limits, delay strategy, and optional maximum delay.
-Requests without retry configuration remain without a retry policy.
-
 # ⚡ Quick Test Examples
-
-CB, CRB, and DCB modes track each in-flight batch separately. A background cleanup
-checks every 5 seconds and removes completed batches while retaining request totals
-and failure outcomes. This does not cap concurrency or change batch scheduling.
-On exit, outstanding batches are awaited before results or errors are returned.
-
-Cooling telemetry (dashboard flags and exports) records watchdog-triggered resource
-pressure only. Configured batch cooldowns still delay batches as specified in the
-plan, but do not create tracked or reported cooling periods.
-Worker cooling reports must use the `Watchdog` source; unsupported sources are rejected.
-The retired iteration identifier field is reserved in the cooling protocol.
 
 ### 1️⃣ Ramp up 1000 clients gradually
 ```bash
@@ -119,6 +101,12 @@ lps --url https://www.example.com -rc 1000 --httpmethod "POST" --payload "URL:ht
 Explore full docs in the [📖 LPS Docs Repo](https://github.com/mohaidr/lps-docs/tree/main)
 
 ### Key Sections:
+- [GUI Workspace](https://github.com/mohaidr/lps-docs/blob/main/articles/20.GUI.md) - Edit plans, test ordered page sequences, inspect resolved requests and responses, configure workloads, and review runs in the browser
+- [Multiple Requests in One Iteration](https://github.com/mohaidr/lps-docs/blob/main/concepts/2.Iterations.md#ordered-pages) - Build an ordered sequence of HTTP requests (LPS 3.0.7.3 or later)
+- [Capture and Reuse Responses](https://github.com/mohaidr/lps-docs/blob/main/articles/15.Capture.md#example-chain-three-pages-in-one-iteration) - A runnable JSONPlaceholder and HTTPBin example passing captured data through headers, a JSON body, and a query string
+- [Ordered Pages Smoke Test](https://github.com/mohaidr/lps-docs/blob/main/examples/23.OrderedPagesSmoke.md) - Validate journey repetitions, page pacing, request expressions, and session-scoped captures before increasing load
+- [Distributed Worker Testing](https://github.com/mohaidr/lps-docs/blob/main/articles/9.DistributedLoadTesting.md) - New and legacy workflows, multi-machine commands, master port compatibility, and worker endpoint setup
+- [Grafana Integration](https://github.com/mohaidr/lps-docs/blob/main/grafana-integration.md) - Dashboard templates, InfluxDB configuration, and access from other devices
 - 🧾 [Commands](https://github.com/mohaidr/lps-docs/blob/main/articles/1.Commands.md)
 - 📄 [Articles](https://github.com/mohaidr/lps-docs/tree/main/articles)
 - 🧠 [Concepts](https://github.com/mohaidr/lps-docs/tree/main/concepts)
@@ -126,13 +114,11 @@ Explore full docs in the [📖 LPS Docs Repo](https://github.com/mohaidr/lps-doc
 - 🔄 [Migration Guide](https://github.com/mohaidr/lps-docs/blob/main/articles/10.MigrationGuide.md) - Upgrading from v3.0.2.5 to v3.0.2.6+
 
 
-# 🚨 Important Notice
+## Version compatibility
 
-> **⚠️ Warning:** This documentation applies **only** to **version 2.0_Preview** and above of the **LPS Tool**.
-> For earlier versions, please visit the [`readme.md`](https://github.com/mohaidr/lps/tree/main/Version) in each version's directory.
-> 
-> ⚠️ **Note:** Version **2.x is NOT backward compatible** with 1.x.
+These guides cover LPS 2.0_Preview and later. LPS 2.x is not backward compatible with 1.x.
 
-> **🔄 Breaking Change in v3.0.2.6:** The `failureCriteria` and old `terminationRules` formats have been **permanently removed**. The last version supporting the old format was **v3.0.2.5**. See the [Migration Guide](https://github.com/mohaidr/lps-docs/blob/main/articles/10.MigrationGuide.md) for details on the new `failureRules` and `terminationRules` inline metric expression format.
+When upgrading plans from 3.0.2.5 or earlier, use the [Migration Guide](https://github.com/mohaidr/lps-docs/blob/main/articles/10.MigrationGuide.md)
+to replace `failureCriteria` and the old `terminationRules` format with inline metric expressions.
 
 ---
