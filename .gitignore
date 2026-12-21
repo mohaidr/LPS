@@ -30,6 +30,7 @@ wwwroot
 # Retain deployed UI bundles referenced by the Razor layout and tool package.
 !/Apis/wwwroot/
 /Apis/wwwroot/*
+!/Apis/wwwroot/lps-icon.svg
 !/Apis/wwwroot/static/
 !/Apis/wwwroot/static/**
 net8.0
