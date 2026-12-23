@@ -26,6 +26,7 @@ internal sealed class WorkspaceExceptionHandler : IExceptionHandler
                 KeyNotFoundException => StatusCodes.Status404NotFound,
                 InvalidOperationException => StatusCodes.Status409Conflict,
                 ArgumentException => StatusCodes.Status400BadRequest,
+                BadHttpRequestException { StatusCode: StatusCodes.Status413PayloadTooLarge } => StatusCodes.Status413PayloadTooLarge,
                 HttpRequestException => StatusCodes.Status502BadGateway,
                 TimeoutException => StatusCodes.Status504GatewayTimeout,
                 _ => 0
@@ -36,6 +37,7 @@ internal sealed class WorkspaceExceptionHandler : IExceptionHandler
             {
                 HttpRequestException => "The target API could not be reached or returned an invalid response.",
                 TimeoutException => "The API request timed out.",
+                BadHttpRequestException { StatusCode: StatusCodes.Status413PayloadTooLarge } => "The request body is too large.",
                 _ => exception.Message
             };
             problem = new ProblemDetails { Status = status, Title = title };

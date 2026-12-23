@@ -1,0 +1,31 @@
+@baseUrl = http://localhost:8010
+
+### Online Ask LPS call: sends this explicit chat data only and consumes website usage quota
+POST {{baseUrl}}/api/workspace/assistant/ask
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "question": "Explain how response captures work.",
+  "context": [],
+  "resultFile": null
+}
+
+### Empty question: 400 problem response, no upstream call
+POST {{baseUrl}}/api/workspace/assistant/ask
+X-LPS-Workspace: 1
+Content-Type: application/json
+
+{
+  "question": "",
+  "context": [],
+  "resultFile": null
+}
+
+### Missing Workspace header: 403, no upstream call
+POST {{baseUrl}}/api/workspace/assistant/ask
+Content-Type: application/json
+
+{
+  "question": "Explain response captures."
+}

@@ -47,6 +47,193 @@ public class WorkspaceServiceTests : IDisposable
     private WorkspaceMetadataStore Metadata => _metadata ??= new(Options);
 
     [Fact]
+    public async Task Assistant_RelaysOnlyExplicitJsonToTheFixedWebsiteWithoutForwardingBrowserHeaders()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        string? outgoing = null;
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (message, token) =>
+            {
+                Assert.Equal(HttpMethod.Post, message.Method);
+                Assert.Equal("https://lpsload.io/docs-chat.php", message.RequestUri!.AbsoluteUri);
+                Assert.Equal("application/json", message.Content!.Headers.ContentType!.MediaType);
+                Assert.Empty(message.Headers);
+                Assert.True(token.CanBeCanceled);
+                outgoing = await message.Content.ReadAsStringAsync(token);
+                return new(HttpStatusCode.OK) { Content = new StringContent("{\"answer\":\"A plan\",\"sources\":[]}") };
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var request = JsonSerializer.Deserialize<AskWorkspaceAssistantRequest>(
+            """{"question":"Explain captures","context":[{"role":"user","content":"Previous"},{"role":"assistant","content":"Answer"}],"resultFile":{"name":"results.json","data":{"count":3,"label":"\u00e9"}},"url":"https://must-not-be-used.test","planId":"must-not-be-read"}""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        var controller = new WorkspaceAssistantController(service);
+        var result = Assert.IsType<OkObjectResult>(await controller.Ask(request, CancellationToken.None));
+        Assert.Equal("A plan", Assert.IsType<JsonElement>(result.Value).GetProperty("answer").GetString());
+        using var payload = JsonDocument.Parse(outgoing!);
+        Assert.Equal(new[] { "question", "context", "resultFile" }, payload.RootElement.EnumerateObject().Select(property => property.Name));
+        Assert.Equal("Explain captures", payload.RootElement.GetProperty("question").GetString());
+        Assert.Equal(2, payload.RootElement.GetProperty("context").GetArrayLength());
+        Assert.Equal("\u00e9", payload.RootElement.GetProperty("resultFile").GetProperty("data").GetProperty("label").GetString());
+        Assert.Contains("\u00e9", outgoing);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(429, "Hourly question limit reached.")]
+    [InlineData(503, "The documentation assistant is not configured yet.")]
+    public async Task Assistant_PreservesUpstreamErrorsAsProblemsWithoutRetrying(int status, string error)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(JsonSerializer.Serialize(new { error })) });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var controller = new WorkspaceAssistantController(new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance));
+        var result = Assert.IsType<ObjectResult>(await controller.Ask(new("Question"), CancellationToken.None));
+        Assert.Equal(status, result.StatusCode);
+        Assert.Equal(error, Assert.IsType<ProblemDetails>(result.Value).Title);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(500, true)]
+    [InlineData(501, false)]
+    public async Task Assistant_QuestionLimitCountsUtf8BytesBeforeSending(int characters, bool accepted)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"answer\":\"Answer\"}") });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        var request = new AskWorkspaceAssistantRequest(new string('\u00e9', characters));
+        if (accepted) Assert.Equal(200, (await service.AskAsync(request, CancellationToken.None)).StatusCode);
+        else await Assert.ThrowsAsync<ArgumentException>(() => service.AskAsync(request, CancellationToken.None));
+        handler.Protected().Verify("SendAsync", accepted ? Times.Once() : Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public async Task Assistant_AttachmentLimitAcceptsExactly256KiBAndRejectsOneMoreByte(int extra, bool accepted)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"answer\":\"Answer\"}") });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        var data = JsonSerializer.SerializeToElement(new { value = new string('x', WorkspaceAssistantLimits.AttachmentBytes - """{"value":""}""".Length + extra) });
+        var request = new AskWorkspaceAssistantRequest("Question", ResultFile: new("results.json", data));
+        if (accepted) await service.AskAsync(request, CancellationToken.None);
+        else await Assert.ThrowsAsync<ArgumentException>(() => service.AskAsync(request, CancellationToken.None));
+        handler.Protected().Verify("SendAsync", accepted ? Times.Once() : Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("partial-context")]
+    [InlineData("wrong-role")]
+    [InlineData("large-context")]
+    [InlineData("filename")]
+    [InlineData("result-data")]
+    public async Task Assistant_RejectsInvalidExplicitInputBeforeAnyOutgoingRequest(string invalid)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        var request = invalid switch
+        {
+            "empty" => new AskWorkspaceAssistantRequest(" "),
+            "partial-context" => new("Question", [new("user", "Partial")]),
+            "wrong-role" => new("Question", [new("assistant", "Wrong"), new("user", "Wrong")]),
+            "large-context" => new("Question", Enumerable.Range(0, 20).Select(index =>
+                new WorkspaceAssistantMessage(index % 2 == 0 ? "user" : "assistant", new string('x', index % 2 == 0 ? 1000 : 12000))).ToArray()),
+            "filename" => new("Question", ResultFile: new("..\\results.json", JsonSerializer.SerializeToElement(new { count = 1 }))),
+            _ => new("Question", ResultFile: new("results.json", JsonSerializer.SerializeToElement("not an object")))
+        };
+        await Assert.ThrowsAsync<ArgumentException>(() => service.AskAsync(request, CancellationToken.None));
+        handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Assistant_BoundsResponsesWithoutTrustingContentLength(int extra)
+    {
+        const string empty = """{"answer":"Answer","padding":""}""";
+        var body = empty.Insert(empty.Length - 2, new string('x', WorkspaceAssistantLimits.ResponseBytes - empty.Length + extra));
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new AssistantResponseStream(Encoding.UTF8.GetBytes(body))) });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        if (extra == 0) Assert.Equal("Answer", (await service.AskAsync(new("Question"), CancellationToken.None)).Body.GetProperty("answer").GetString());
+        else await Assert.ThrowsAsync<HttpRequestException>(() => service.AskAsync(new("Question"), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(200, "{")]
+    [InlineData(200, """{"answer":""}""")]
+    [InlineData(302, """{"answer":"Do not follow this redirect"}""")]
+    public async Task Assistant_InvalidUpstreamResponsesFailExplicitly(int status, string body)
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent(body) });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        await Assert.ThrowsAsync<HttpRequestException>(() => service.AskAsync(new("Question"), CancellationToken.None));
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Assistant_CancelStopsReadingTheUpstreamBodyAndTransportTimeoutsRemainDistinct()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new WaitingAssistantResponseStream()) });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = new WorkspaceAssistantService(client, NullLogger<WorkspaceAssistantService>.Instance);
+        using var cancellation = new CancellationTokenSource();
+        var pending = service.AskAsync(new("Question"), cancellation.Token);
+        Assert.False(pending.IsCompleted);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ThrowsAsync(new TaskCanceledException("Transport timeout."));
+        await Assert.ThrowsAsync<TimeoutException>(() => service.AskAsync(new("Question"), CancellationToken.None));
+    }
+
+    private sealed class AssistantResponseStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
+    }
+
+    [Fact]
+    public async Task Assistant_OversizedHttpBodiesReturn413ProblemsInsteadOfServerErrors()
+    {
+        var handler = new LPS.UI.Core.Web.Middleware.WorkspaceExceptionHandler();
+        using var services = new ServiceCollection().AddOptions().BuildServiceProvider();
+        using var body = new MemoryStream();
+        var context = new DefaultHttpContext { RequestServices = services };
+        context.Response.Body = body;
+        Assert.True(await handler.TryHandleAsync(context, new BadHttpRequestException("Request body too large.", 413), CancellationToken.None));
+        Assert.Equal(413, context.Response.StatusCode);
+        Assert.StartsWith("application/problem+json", context.Response.ContentType);
+        body.Position = 0;
+        using var problem = await JsonDocument.ParseAsync(body);
+        Assert.Equal("The request body is too large.", problem.RootElement.GetProperty("title").GetString());
+    }
+
+    private sealed class WaitingAssistantResponseStream : MemoryStream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        }
+    }
+
+    [Fact]
     public async Task JsonFiles_CancelledWriteKeepsTheOriginalAndRemovesTemporaryFiles()
     {
         Directory.CreateDirectory(_directory);
