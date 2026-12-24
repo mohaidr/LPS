@@ -44,9 +44,22 @@ namespace LPS.Infrastructure.Common.LPSSerializer
 
         public override void Write(Utf8JsonWriter writer, T value, JsonSerializerOptions options)
         {
+            if (value is null)
+            {
+                writer.WriteNullValue();
+                return;
+            }
+
+            var runtimeType = value.GetType();
+            if (typeof(T) == typeof(object) && runtimeType != typeof(object))
+            {
+                JsonSerializer.Serialize(writer, value, runtimeType, options);
+                return;
+            }
+
             writer.WriteStartObject();
 
-            foreach (var property in typeof(T).GetProperties(BindingFlags.Public | BindingFlags.Instance))
+            foreach (var property in runtimeType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
             {
                 var propertyValue = property.GetValue(value);
 

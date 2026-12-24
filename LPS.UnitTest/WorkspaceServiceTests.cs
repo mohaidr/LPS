@@ -1180,6 +1180,91 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Plans_SavingKeepsOrderPreviewsAndExistingPageCursorsStable(bool unfiled)
+    {
+        using var service = new WorkspacePlanService(Options, Metadata);
+        var collection = await new WorkspaceCollectionService(Metadata).SaveAsync(null, "Stable order", CancellationToken.None);
+        for (var index = 0; index < 25; index++)
+        {
+            var plan = CreatePlan();
+            plan.Name = $"Stable {index:D2}";
+            var saved = await service.SaveAsync(null, plan, CancellationToken.None);
+            if (!unfiled) await Metadata.SetPlanCollectionAsync(saved.Id, collection.Id, CancellationToken.None);
+        }
+        var collectionId = unfiled ? (Guid?)null : collection.Id;
+        var first = await service.ListAsync(CancellationToken.None, collectionId: collectionId, unfiled: unfiled);
+        var second = await service.ListAsync(CancellationToken.None, cursor: first.NextCursor, collectionId: collectionId, unfiled: unfiled);
+        var originalOrder = first.Items.Concat(second.Items).Select(item => item.Id).ToArray();
+        foreach (var item in new[] { first.Items[5], first.Items[^1], second.Items[^1] })
+        {
+            var saved = await service.GetAsync(item.Id, CancellationToken.None);
+            saved.Plan.Name += " renamed";
+            var updated = await service.SaveAsync(item.Id, saved.Plan, CancellationToken.None);
+            Assert.True(updated.UpdatedAt > item.UpdatedAt);
+        }
+
+        var refreshed = await service.ListAsync(CancellationToken.None, collectionId: collectionId, unfiled: unfiled, search: "Stable");
+        var continued = await service.ListAsync(CancellationToken.None, cursor: first.NextCursor, collectionId: collectionId, unfiled: unfiled);
+        Assert.Equal(originalOrder, refreshed.Items.Concat(continued.Items).Select(item => item.Id));
+        Assert.Equal(first.NextCursor, refreshed.NextCursor);
+        Assert.EndsWith(" renamed", refreshed.Items[5].Name);
+        var previews = await service.PreviewAsync([collection.Id], null, CancellationToken.None);
+        Assert.Equal(first.Items.Select(item => item.Id),
+            previews.Groups.Single(group => group.CollectionId == collectionId).Items.Select(item => item.Id));
+
+        using var restartedMetadata = new WorkspaceMetadataStore(Options);
+        using var restarted = new WorkspacePlanService(Options, restartedMetadata);
+        var restored = await restarted.ListAsync(CancellationToken.None, limit: 50, collectionId: collectionId, unfiled: unfiled);
+        Assert.Equal(originalOrder, restored.Items.Select(item => item.Id));
+        var created = await restarted.SaveAsync(null, CreatePlan(), CancellationToken.None);
+        if (!unfiled) await restartedMetadata.SetPlanCollectionAsync(created.Id, collection.Id, CancellationToken.None);
+        var withNewPlan = await restarted.ListAsync(CancellationToken.None, limit: 50, collectionId: collectionId, unfiled: unfiled);
+        Assert.Equal(new[] { created.Id }.Concat(originalOrder), withNewPlan.Items.Select(item => item.Id));
+    }
+
+    [Fact]
+    public async Task Plans_UpgradePreservesExistingOrderAndFreezesPositionsAcrossSaves()
+    {
+        Directory.CreateDirectory(_directory);
+        var ids = Enumerable.Range(1, 3).Select(index => Guid.Parse($"00000000-0000-0000-0000-{index:D12}")).ToArray();
+        var updated = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            $"Data Source={Path.Combine(_directory, "workspace.db")};Pooling=False"))
+        {
+            await connection.OpenAsync();
+            using var schema = connection.CreateCommand();
+            schema.CommandText = """
+                CREATE TABLE metadata_migrations (name TEXT PRIMARY KEY);
+                INSERT INTO metadata_migrations VALUES ('legacy-json-v1'), ('plan-metadata-v1');
+                CREATE TABLE plans (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, name_key TEXT NOT NULL,
+                    updated_at TEXT NOT NULL, updated_ticks INTEGER NOT NULL);
+                """;
+            await schema.ExecuteNonQueryAsync();
+            for (var index = 0; index < ids.Length; index++)
+            {
+                using var insert = connection.CreateCommand();
+                insert.CommandText = "INSERT INTO plans VALUES (@id, 'Existing', 'EXISTING', @updated, @ticks)";
+                insert.Parameters.AddWithValue("@id", ids[index].ToString());
+                var timestamp = updated.AddDays(index == 0 ? 0 : 1);
+                insert.Parameters.AddWithValue("@updated", timestamp.ToString("O"));
+                insert.Parameters.AddWithValue("@ticks", timestamp.UtcTicks);
+                await insert.ExecuteNonQueryAsync();
+            }
+        }
+        var expected = ids.Reverse().ToArray();
+        Assert.Equal(expected, (await Metadata.ListPlansAsync(20, null, null, null, false, CancellationToken.None)).Items.Select(item => item.Id));
+        await Metadata.SavePlanAsync(new WorkspacePlan(ids[0], DateTimeOffset.UtcNow, CreatePlan()), CancellationToken.None);
+        using var restarted = new WorkspaceMetadataStore(Options);
+        var after = await restarted.ListPlansAsync(20, null, null, null, false, CancellationToken.None);
+        Assert.Equal(expected, after.Items.Select(item => item.Id));
+        Assert.Equal("Workspace test", after.Items[^1].Name);
+        Assert.True(after.Items[^1].UpdatedAt > updated);
+    }
+
+    [Theory]
     [InlineData(20, false)]
     [InlineData(21, true)]
     public async Task Plans_LoadMoreOnlyWhenAnotherPlanExists(int count, bool more)
@@ -2267,6 +2352,11 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(200, results[0].StatusCode);
         Assert.Equal($"{{\"token\":\"token-{attempts}\"}}", results[0].Body);
         Assert.Equal(refresh ? "token-2" : "token-1", results[1].Request!.Headers["X-Token"].Single());
+        Assert.NotNull(results[0].ResolvedVariables);
+        Assert.Equal(attempts, results[0].ResolvedVariables.Count(value => value.Expression == "${Login.StatusCode}"));
+        Assert.Contains(results[1].ResolvedVariables!, value =>
+            value.Expression == "${Login.Body.token}" && value.Value == (refresh ? "token-2" : "token-1"));
+        Assert.DoesNotContain(results[0].ResolvedVariables, value => value.Expression == "${Login.Body.token}");
     }
 
     [Theory]
@@ -2769,15 +2859,24 @@ public class WorkspaceServiceTests : IDisposable
             ]
         };
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await Task.WhenAll(service.SendAsync(sequence("first"), timeout.Token), service.SendAsync(sequence("second"), timeout.Token));
+        var previews = await Task.WhenAll(service.SendAsync(sequence("first"), timeout.Token), service.SendAsync(sequence("second"), timeout.Token));
         Assert.Equal("Bearer first", replies["first"]);
         Assert.Equal("Bearer second", replies["second"]);
+        foreach (var (preview, user) in previews.Zip(new[] { "first", "second" }))
+        {
+            Assert.Empty(preview[0].ResolvedVariables!);
+            Assert.Contains(preview[1].ResolvedVariables!, value =>
+                value.Expression == "${Login.Body.token}" && value.Value == user);
+            Assert.DoesNotContain(preview[1].ResolvedVariables!, value => value.Value == (user == "first" ? "second" : "first"));
+        }
         var isolated = await service.SendAsync(new HttpRequestDto
         {
             URL = "https://example.test/check", HttpMethod = "GET", HttpHeaders = new() { ["Authorization"] = "${Login.Body.token}" }
         }, timeout.Token);
         Assert.Equal(200, isolated.StatusCode);
         Assert.Equal("${Login.Body.token}", replies["check"]);
+        Assert.Contains(isolated.ResolvedVariables!, value =>
+            value.Expression == "${Login.Body.token}" && value.Value == "${Login.Body.token}");
     }
 
     [Theory]
@@ -2821,7 +2920,8 @@ public class WorkspaceServiceTests : IDisposable
             new() { Name = "Base", Value = "https://example.test/api" },
             new() { Name = "Token", Value = "shared" },
             new() { Name = "Count", Value = "12", As = "Int" },
-            new() { Name = "Next", Value = "https://other.test/next" }
+            new() { Name = "Next", Value = "https://other.test/next" },
+            new() { Name = "Unused", Value = "not looked up" }
         ];
         EnvironmentDto[] environments =
         [
@@ -2837,16 +2937,168 @@ public class WorkspaceServiceTests : IDisposable
         using var client = new HttpClient(handler.Object);
         var service = CreateRequestService(client);
 
-        await service.SendAsync(preview, CancellationToken.None);
-        await service.SendAsync(preview, CancellationToken.None);
+        var first = await service.SendAsync(preview, CancellationToken.None);
+        var snapshots = JsonSerializer.Serialize(first.Select(result => result.ResolvedVariables));
+        var second = await service.SendAsync(preview, CancellationToken.None);
 
         var tokenValue = environmentName == null ? "shared" : "dev-token";
+        foreach (var results in new[] { first, second })
+        {
+            Assert.NotNull(results[0].ResolvedVariables);
+            Assert.NotNull(results[1].ResolvedVariables);
+            Assert.Contains(results[0].ResolvedVariables, value => value.Expression == "${Token}" && value.Value == tokenValue);
+            Assert.Contains(results[0].ResolvedVariables, value =>
+                value.Expression == "${Count}" && value.Value == (environmentName == null ? "12" : "24"));
+            Assert.Contains(results[1].ResolvedVariables, value => value.Expression == "${Login.Body.token}" && value.Value == "captured");
+            Assert.DoesNotContain(results[0].ResolvedVariables, value => value.Expression == "${Login.Body.token}");
+            Assert.DoesNotContain(results[1].ResolvedVariables, value => value.Expression == "${Count}");
+            Assert.DoesNotContain(results.SelectMany(result => result.ResolvedVariables!), value => value.Expression == "${Unused}");
+            Assert.Equal(new[] { "7", "8" }, results.SelectMany(result => result.ResolvedVariables!)
+                .Where(value => value.Expression == "${counter(start=7, name=preview)}").Select(value => value.Value));
+        }
+        Assert.Equal(snapshots, JsonSerializer.Serialize(first.Select(result => result.ResolvedVariables)));
         Assert.Equal(new[] { environmentName == null ? "https://example.test/api/first" : "https://dev.test/api/first",
             "https://other.test/next" }, sent.Take(2).Select(item => item.Url));
         Assert.Equal(new[] { $"Bearer {tokenValue}", $"{tokenValue}-captured" }, sent.Take(2).Select(item => item.Authorization));
         Assert.Equal(new[] { "7", "8", "7", "8" }, sent.Select(item => item.Counter));
         Assert.Equal(environmentName == null ? "12" : "24", sent[0].Body);
         Assert.Equal(original, JsonSerializer.Serialize(preview));
+    }
+
+    [Theory]
+    [InlineData(1, 4095, false)]
+    [InlineData(1, 4097, true)]
+    [InlineData(201, 1, true)]
+    [InlineData(20, 4096, true)]
+    public async Task Variables_ResolvedPreviewsAreBoundedWithoutChangingRequestsOrTheNextPage(
+        int lookups, int length, bool truncated)
+    {
+        var value = length == 4097 ? new string('x', 4095) + "\U0001F600" : new string('x', length);
+        var bodies = new List<string>();
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                bodies.Add(await request.Content!.ReadAsStringAsync(token));
+                return new(HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        {
+            Name = "Bounded resolutions", HttpRequest = null,
+            HttpRequests =
+            [
+                new() { URL = "https://example.test/first", HttpMethod = "POST",
+                    Payload = new() { Type = 0, Raw = string.Concat(Enumerable.Repeat("${Value}", lookups)) } },
+                new() { URL = "https://example.test/next", HttpMethod = "POST",
+                    Payload = new() { Type = 0, Raw = "${Tail}" } }
+            ]
+        }, [new() { Name = "Value", Value = value }, new() { Name = "Tail", Value = "done" }], CancellationToken.None);
+
+        Assert.Equal(string.Concat(Enumerable.Repeat(value, lookups)), bodies[0]);
+        Assert.Equal("done", bodies[1]);
+        Assert.NotNull(results[0].ResolvedVariables);
+        Assert.Equal(lookups == 201 ? 200 : lookups == 20 ? 16 : 1, results[0].ResolvedVariables.Count);
+        Assert.Equal("${Value}", results[0].ResolvedVariables[0].Expression);
+        Assert.Equal(value[..Math.Min(value.Length, length == 4097 ? 4095 : 4096)], results[0].ResolvedVariables[0].Value);
+        Assert.Equal(length > 4096, results[0].ResolvedVariables[0].Truncated);
+        Assert.All(results[0].ResolvedVariables, item =>
+        {
+            Assert.InRange(item.Expression.Length, 0, 4096);
+            Assert.InRange(item.Value.Length, 0, 4096);
+            Assert.False(item.Value.Length > 0 && char.IsHighSurrogate(item.Value[^1]));
+        });
+        Assert.InRange(results[0].ResolvedVariables.Sum(item => item.Expression.Length + item.Value.Length), 1, 65536);
+        if (lookups == 20)
+            Assert.Equal(65536, results[0].ResolvedVariables.Sum(item => item.Expression.Length + item.Value.Length));
+        Assert.Equal(truncated, results[0].ResolvedVariablesTruncated);
+        Assert.Contains(results[1].ResolvedVariables!, item => item.Expression == "${Tail}" && item.Value == "done" && !item.Truncated);
+        Assert.False(results[1].ResolvedVariablesTruncated);
+    }
+
+    [Fact]
+    public async Task Variables_LongExpressionsAreShortenedWithoutChangingTheirEvaluation()
+    {
+        var placeholder = "Unknown(" + new string('x', 5000) + ")";
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (request, token) =>
+            {
+                Assert.Equal("", await request.Content!.ReadAsStringAsync(token));
+                return new(HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "POST",
+            Payload = new() { Type = 0, Raw = "${" + placeholder + "}" }
+        }, CancellationToken.None);
+        var resolution = Assert.Single(result.ResolvedVariables!);
+        Assert.Equal("${" + placeholder[..4093] + "}", resolution.Expression);
+        Assert.Equal("", resolution.Value);
+        Assert.True(resolution.Truncated);
+        Assert.True(result.ResolvedVariablesTruncated);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Variables_FailedOrCancelledPreviewsDoNotLeakResolutionsIntoTheNextSend(bool cancel)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var attempts = 0;
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>((_, token) =>
+            {
+                if (++attempts == 1)
+                {
+                    if (cancel)
+                    {
+                        cancellation.Cancel();
+                        token.ThrowIfCancellationRequested();
+                    }
+                    throw new HttpRequestException("Synthetic failure");
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+            });
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var service = CreateRequestService(client);
+        var request = new HttpRequestDto
+        {
+            URL = "https://example.test", HttpMethod = "GET",
+            HttpHeaders = new() { ["X-Counter"] = "${counter(start=7, name=preview)}" }
+        };
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.SendAsync(request, cancellation.Token));
+        else
+            await Assert.ThrowsAsync<HttpRequestException>(() => service.SendAsync(request, cancellation.Token));
+        var next = await service.SendAsync(request, CancellationToken.None);
+        var resolution = Assert.Single(next.ResolvedVariables!);
+        Assert.Equal("${counter(start=7, name=preview)}", resolution.Expression);
+        Assert.Equal("7", resolution.Value);
+    }
+
+    [Fact]
+    public async Task Variables_SkippedPagesReturnOnlyTheirOwnResolvedConditions()
+    {
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
+        using var client = new HttpClient(handler.Object, disposeHandler: false);
+        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        {
+            Name = "Skip resolutions", HttpRequest = null,
+            HttpRequests =
+            [
+                new() { URL = "https://example.test/skipped", HttpMethod = "GET", SkipIf = "${Skip}" },
+                new() { URL = "https://example.test/sent", HttpMethod = "GET" }
+            ]
+        }, [new() { Name = "Skip", Value = "true", As = "Boolean" }], CancellationToken.None);
+        Assert.True(results[0].Skipped);
+        Assert.Contains(results[0].ResolvedVariables!, value => value.Expression == "${Skip}" && value.Value.Equals("true", StringComparison.OrdinalIgnoreCase));
+        Assert.Empty(results[1].ResolvedVariables!);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     [Theory]

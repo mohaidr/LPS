@@ -107,20 +107,21 @@ public sealed class WorkspaceMetadataStore : IWorkspaceMetadataStore, IDisposabl
             ("@collection", collectionId?.ToString()), ("@unfiled", unfiled), ("@search", SearchPattern(search)));
         var total = Convert.ToInt32(await count.ExecuteScalarAsync(token), CultureInfo.InvariantCulture);
         using var query = Command(connection, $"""
-            SELECT p.id, p.updated_at, p.name, m.collection_id FROM plans p
+            SELECT p.id, p.updated_at, p.name, m.collection_id, p.sort_ticks FROM plans p
             LEFT JOIN collection_memberships m ON m.plan_id = p.id WHERE {filter}
-            AND (@ticks IS NULL OR p.updated_ticks < @ticks OR (p.updated_ticks = @ticks AND p.id < @id))
-            ORDER BY p.updated_ticks DESC, p.id DESC LIMIT @limit
+            AND (@ticks IS NULL OR p.sort_ticks < @ticks OR (p.sort_ticks = @ticks AND p.id < @id))
+            ORDER BY p.sort_ticks DESC, p.id DESC LIMIT @limit
             """, ("@collection", collectionId?.ToString()), ("@unfiled", unfiled), ("@search", SearchPattern(search)),
             ("@ticks", after.Ticks), ("@id", after.Id), ("@limit", limit + 1));
-        var items = new List<WorkspacePlanSummary>();
+        var rows = new List<(WorkspacePlanSummary Plan, long SortTicks)>();
         await using var reader = await query.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
-            items.Add(new(Guid.Parse(reader.GetString(0)), DateTimeOffset.Parse(reader.GetString(1), CultureInfo.InvariantCulture),
-                reader.GetString(2), reader.IsDBNull(3) ? null : Guid.Parse(reader.GetString(3))));
-        var more = items.Count > limit;
-        if (more) items.RemoveAt(limit);
-        return new(items, total, more ? WriteCursor(items[^1].UpdatedAt.UtcTicks, items[^1].Id) : null);
+            rows.Add((new(Guid.Parse(reader.GetString(0)), DateTimeOffset.Parse(reader.GetString(1), CultureInfo.InvariantCulture),
+                reader.GetString(2), reader.IsDBNull(3) ? null : Guid.Parse(reader.GetString(3))), reader.GetInt64(4)));
+        var more = rows.Count > limit;
+        if (more) rows.RemoveAt(limit);
+        return new(rows.Select(row => row.Plan).ToArray(), total,
+            more ? WriteCursor(rows[^1].SortTicks, rows[^1].Plan.Id) : null);
     }
 
     public async Task<WorkspacePlanPreviews> PreviewPlansAsync(IReadOnlyList<Guid> collectionIds, string? search, CancellationToken token)
@@ -154,7 +155,8 @@ public sealed class WorkspaceMetadataStore : IWorkspaceMetadataStore, IDisposabl
         CancellationToken token)
     {
         using var command = Command(connection, """
-            INSERT INTO plans (id, name, name_key, updated_at, updated_ticks) VALUES (@id, @name, @key, @updated, @ticks)
+            INSERT INTO plans (id, name, name_key, updated_at, updated_ticks, sort_ticks)
+            VALUES (@id, @name, @key, @updated, @ticks, @ticks)
             ON CONFLICT(id) DO UPDATE SET name = excluded.name, name_key = excluded.name_key,
                 updated_at = excluded.updated_at, updated_ticks = excluded.updated_ticks
             """, ("@id", plan.Id.ToString()), ("@name", plan.Plan.Name), ("@key", plan.Plan.Name.ToUpperInvariant()),
@@ -373,6 +375,19 @@ public sealed class WorkspaceMetadataStore : IWorkspaceMetadataStore, IDisposabl
                 """))
                 await schema.ExecuteNonQueryAsync(token);
             using var transaction = connection.BeginTransaction();
+            using var ordered = Command(connection, "SELECT COUNT(*) FROM metadata_migrations WHERE name = 'plan-order-v1'");
+            ordered.Transaction = transaction;
+            if (Convert.ToInt32(await ordered.ExecuteScalarAsync(token), CultureInfo.InvariantCulture) == 0)
+            {
+                using var migration = Command(connection, """
+                    ALTER TABLE plans ADD COLUMN sort_ticks INTEGER NOT NULL DEFAULT 0;
+                    UPDATE plans SET sort_ticks = updated_ticks;
+                    CREATE INDEX plans_order ON plans(sort_ticks DESC, id DESC);
+                    INSERT INTO metadata_migrations (name) VALUES ('plan-order-v1');
+                    """);
+                migration.Transaction = transaction;
+                await migration.ExecuteNonQueryAsync(token);
+            }
             using var imported = Command(connection, "SELECT COUNT(*) FROM metadata_migrations WHERE name = 'legacy-json-v1'");
             imported.Transaction = transaction;
             if (Convert.ToInt32(await imported.ExecuteScalarAsync(token), CultureInfo.InvariantCulture) == 0)

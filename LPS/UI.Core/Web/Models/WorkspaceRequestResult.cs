@@ -14,7 +14,12 @@ public sealed record WorkspaceRequestResult(
     string? BodyBase64 = null,
     WorkspaceSentRequest? Request = null,
     bool Skipped = false,
-    string? SkipReason = null);
+    string? SkipReason = null,
+    IReadOnlyList<WorkspaceResolvedVariable>? ResolvedVariables = null,
+    bool ResolvedVariablesTruncated = false);
+
+/// <summary>A bounded copy of an expression and its actual resolved text during one page's execution.</summary>
+public sealed record WorkspaceResolvedVariable(string Expression, string Value, bool Truncated = false);
 
 /// <summary>The resolved HTTP client request, including a bounded copy of its serialized body, not a raw network capture.</summary>
 public sealed record WorkspaceSentRequest(

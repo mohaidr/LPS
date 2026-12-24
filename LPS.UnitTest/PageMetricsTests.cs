@@ -25,6 +25,8 @@ using LPS.Infrastructure.Monitoring.MetricsServices;
 using LPS.Infrastructure.Monitoring.Status;
 using LPS.Infrastructure.Monitoring.Windowed;
 using LPS.Infrastructure.Nodes;
+using LPS.Infrastructure.PlaceHolderService;
+using LPS.Infrastructure.Skip;
 using LPS.Infrastructure.VariableServices.GlobalVariableManager;
 using LPS.Infrastructure.VariableServices.VariableHolders;
 using LPS.UI.Core.Services;
@@ -32,11 +34,101 @@ using Moq;
 using Xunit.Abstractions;
 using LPS.Infrastructure.FailureEvaluator;
 using LPS.Infrastructure.Monitoring.TerminationServices;
+using LPS.Infrastructure.Monitoring.MetricsVariables;
 
 namespace LPS.UnitTest;
 
 public sealed class PageMetricsTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task Stringify_PreservesAllMetricFamiliesIncludingZeroValues()
+    {
+        using var fixture = new Fixture();
+        await fixture.RecordAsync(fixture.Iteration.HttpRequests[0].Id, HttpStatusCode.OK, 10);
+        await fixture.RecordAsync(fixture.Iteration.HttpRequests[1].Id, HttpStatusCode.OK, 20);
+        await fixture.Service.FinalizeIterationMetricsAsync(fixture.Iteration.Id, CancellationToken.None);
+
+        var metrics = fixture.Parent.OfType<BaseMetricAggregator>().ToDictionary(metric => metric.MetricType,
+            metric => JsonSerializer.Deserialize<JsonElement>(metric.Stringify()));
+
+        Assert.Equal(2, metrics[LPSMetricType.Throughput].GetProperty("RequestsCount").GetInt32());
+        Assert.Equal(0, metrics[LPSMetricType.Throughput].GetProperty("FailedRequestsCount").GetInt32());
+        Assert.Equal(20, metrics[LPSMetricType.Time].GetProperty("TotalTime").GetProperty("P90").GetDouble());
+        Assert.Equal(30, metrics[LPSMetricType.DataTransmission].GetProperty("DataSent").GetDouble());
+        Assert.Equal(2, metrics[LPSMetricType.ResponseCode].GetProperty("ResponseSummaries")[0].GetProperty("Count").GetInt32());
+        Assert.All(metrics.Values, metric => Assert.False(metric.TryGetProperty("IterationName", out _)));
+    }
+
+    [Fact]
+    public void Stringify_DoesNotHideSerializationErrors()
+    {
+        using var fixture = new Fixture();
+        var aggregator = new SnapshotAggregator(fixture, new UnsupportedSnapshot());
+
+        Assert.Throws<NotSupportedException>(() => aggregator.Stringify());
+    }
+
+    [Fact]
+    public void Stringify_RejectsMissingSnapshotsExplicitly()
+    {
+        using var fixture = new Fixture();
+        var aggregator = new SnapshotAggregator(fixture, null);
+
+        var error = Assert.Throws<InvalidOperationException>(() => aggregator.Stringify());
+        Assert.Equal("Dimension set is empty", error.Message);
+    }
+
+    [Theory]
+    [InlineData("Throughput.RequestsCount", "2", "<> 1", EntityExecutionStatus.Failed)]
+    [InlineData("Throughput.SuccessfulRequestCount", "2", "<> 1", EntityExecutionStatus.Failed)]
+    [InlineData("Throughput.RequestsCount", "2", "<> 2", EntityExecutionStatus.Success)]
+    [InlineData("Throughput.FailedRequestsCount", "0", "<> 0", EntityExecutionStatus.Success)]
+    [InlineData("Duration.TotalTime.P90", "20", "< 0", EntityExecutionStatus.Success)]
+    [InlineData("DataTransmission.DataSent", "30", "<> 30", EntityExecutionStatus.Success)]
+    [InlineData("ResponseCode.ResponseSummaries[0].Count", "2", "<> 2", EntityExecutionStatus.Success)]
+    public async Task FailureEvaluation_ResolvesPublishedMetricFieldsBeforeCachingTerminalStatus(
+        string metricPath, string expectedValue, string condition, EntityExecutionStatus expectedStatus)
+    {
+        var placeholder = "${Metrics.Main.Sequence." + metricPath + "}";
+        using var fixture = new Fixture(failureRules:
+        [
+            new FailureRule("ErrorRate > 0", ">= 400"),
+            new FailureRule(null, expression: $"{placeholder} {condition}")
+        ]);
+        var variables = new VariableManager(fixture.Operation, fixture.Logger);
+        var sessions = new SessionManager(fixture.Operation, fixture.Logger);
+        var resolver = new PlaceholderResolverService(
+            new PlaceholderProcessor([], sessions, variables, fixture.Operation, fixture.Logger),
+            fixture.Operation, fixture.Logger);
+        var publisher = new MetricsVariableService(variables, resolver, fixture.Logger, fixture.Operation);
+        fixture.Variables.Setup(service => service.PutMetricAsync(It.IsAny<string>(), It.IsAny<string>(),
+                It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns((string round, string iteration, string metric, string json, CancellationToken token) =>
+                publisher.PutMetricAsync(round, iteration, metric, json, token));
+        await fixture.RecordAsync(fixture.Iteration.HttpRequests[0].Id, HttpStatusCode.OK, 10);
+        await fixture.RecordAsync(fixture.Iteration.HttpRequests[1].Id, HttpStatusCode.OK, 20);
+        var commands = new Mock<ICommandStatusMonitor<HttpIteration>>();
+        commands.Setup(service => service.QueryAsync(fixture.Iteration))
+            .ReturnsAsync(new List<CommandExecutionStatus> { CommandExecutionStatus.Completed });
+        var fetcher = new Mock<IMetricFetcher>();
+        fetcher.Setup(service => service.GetMetricValueAsync(It.IsAny<string>(), "ErrorRate",
+                ">= 400", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(0);
+        var evaluator = new ExpressionEvaluator(resolver, fixture.Master, fixture.Operation, fixture.Logger);
+        var failure = new IterationFailureEvaluator(commands.Object, fixture.Master, fixture.Discovery,
+            fixture.Logger, fixture.Operation, fetcher.Object, Mock.Of<IRuleService>(), evaluator);
+        using var cancellation = new CancellationTokenSource();
+        var status = new IterationStatusMonitor(Mock.Of<ITerminationCheckerService>(), failure,
+            commands.Object, fixture.Live, cancellation, fixture.Logger, fixture.Service);
+
+        Assert.Equal(expectedStatus, await status.GetTerminalStatusAsync(fixture.Iteration));
+        Assert.Equal(expectedValue, await resolver.ResolvePlaceholdersAsync<string>(placeholder, "", CancellationToken.None));
+        Assert.Equal(expectedStatus, await status.GetTerminalStatusAsync(fixture.Iteration));
+        Mock.Get(fixture.Logger).Verify(logger => logger.LogAsync(
+            It.Is<string>(message => message.Contains("Failed to evaluate the expression")),
+            LPSLoggingLevel.Error, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -1103,6 +1195,19 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
             => request.Method == HttpMethod.Options
                 ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))
                 : Task.FromException<HttpResponseMessage>(new HttpRequestException("Connection failed before response headers"));
+    }
+
+    private sealed class SnapshotAggregator(Fixture fixture, IMetricShapshot? snapshot)
+        : BaseMetricAggregator(fixture.Iteration, fixture.Logger, fixture.Operation, fixture.Live)
+    {
+        protected override IMetricShapshot Snapshot => snapshot!;
+        public override LPSMetricType MetricType => LPSMetricType.Throughput;
+    }
+
+    private sealed class UnsupportedSnapshot : IMetricShapshot
+    {
+        public DateTime TimeStamp => DateTime.UnixEpoch;
+        public Action Unsupported { get; } = () => { };
     }
 
     private sealed class Fixture : IDisposable

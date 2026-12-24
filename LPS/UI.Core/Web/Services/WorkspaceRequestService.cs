@@ -112,9 +112,11 @@ public sealed class WorkspaceRequestService(
         services.AddSingleton<INodeMetadata>(_ => new NodeMetadata(ClusterConfiguration.GetDefaultInstance(INode.NodeIP, 0)));
         services.AddSingleton<IExpressionEvaluator, ExpressionEvaluator>();
         services.AddPlaceholderResolution();
-        services.AddSingleton<IPlaceholderProcessor>(provider => new PreviewPlaceholderProcessor(
+        services.AddSingleton<PreviewPlaceholderProcessor>(provider => new PreviewPlaceholderProcessor(
             new PlaceholderProcessor(provider.GetServices<IPlaceholderMethod>(), sessions, variables, operation, logger), token));
+        services.AddSingleton<IPlaceholderProcessor>(provider => provider.GetRequiredService<PreviewPlaceholderProcessor>());
         using var provider = services.BuildServiceProvider();
+        var processor = provider.GetRequiredService<PreviewPlaceholderProcessor>();
         var resolver = provider.GetRequiredService<IPlaceholderResolverService>();
         var evaluator = provider.GetRequiredService<IExpressionEvaluator>();
         var executor = new DomainRequest.Executor(evaluator, logger, operation);
@@ -153,7 +155,7 @@ public sealed class WorkspaceRequestService(
         {
             logger.Log(reason, LPSLoggingLevel.Information, token);
             return new(null, "", "", new Dictionary<string, string[]>(), "", "text", 0, false, 0,
-                Skipped: true, SkipReason: reason);
+                Skipped: true, SkipReason: reason, ResolvedVariables: []);
         }
         try
         {
@@ -174,6 +176,7 @@ public sealed class WorkspaceRequestService(
                 foreach (var draft in requests)
                 {
                     token.ThrowIfCancellationRequested();
+                    processor.BeginRequest();
                     draft.DeepCopy(out var copy);
                     var sequenceUrl = baseUrl == null && RequestSequenceUrl.IsAbsolute(copy.URL)
                         ? null : new RequestSequenceUrl(baseUrl, copy.URL);
@@ -226,13 +229,14 @@ public sealed class WorkspaceRequestService(
                     }, token);
                     if (status == CommandExecutionStatus.Skipped)
                     {
-                        results.Add(SkippedResult($"Request skipped because skipIf '{request.SkipIf}' evaluated to true. No request was sent."));
+                        results.Add(processor.CompleteRequest(SkippedResult(
+                            $"Request skipped because skipIf '{request.SkipIf}' evaluated to true. No request was sent.")));
                         continue;
                     }
                     token.ThrowIfCancellationRequested();
                     if (preview == null)
                         throw new InvalidOperationException("The executed request did not produce a preview response.");
-                    results.Add(await FormatPreviewAsync(preview, elapsed, token));
+                    results.Add(processor.CompleteRequest(await FormatPreviewAsync(preview, elapsed, token)));
                 }
             }
             finally
@@ -245,6 +249,7 @@ public sealed class WorkspaceRequestService(
         }
         finally
         {
+            processor.Clear();
             sessions.CleanupSession(engine.SessionId);
         }
     }
@@ -363,13 +368,85 @@ public sealed class WorkspaceRequestService(
     private sealed class PreviewPlaceholderProcessor(
         PlaceholderProcessor inner, CancellationToken operationToken) : IPlaceholderProcessor
     {
+        private const int MaximumEntries = 200;
+        private const int MaximumFieldCharacters = 4096;
+        private const int MaximumTotalCharacters = 65536;
+        private readonly object _gate = new();
+        private List<WorkspaceResolvedVariable>? _resolutions;
+        private int _characters;
+        private bool _truncated;
+
+        public void BeginRequest()
+        {
+            lock (_gate)
+            {
+                Reset();
+                _resolutions = [];
+            }
+        }
+
+        public WorkspaceRequestResult CompleteRequest(WorkspaceRequestResult result)
+        {
+            lock (_gate)
+            {
+                var snapshot = result with
+                {
+                    ResolvedVariables = _resolutions?.ToArray() ?? [],
+                    ResolvedVariablesTruncated = _truncated
+                };
+                Reset();
+                return snapshot;
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_gate) Reset();
+        }
+
+        private void Reset()
+        {
+            _resolutions = null;
+            _characters = 0;
+            _truncated = false;
+        }
+
         public async Task<string> ProcessPlaceholderAsync(string placeholder, string sessionId, CancellationToken token)
         {
             token = token.CanBeCanceled ? token : operationToken;
             token.ThrowIfCancellationRequested();
             var resolved = await inner.ProcessPlaceholderAsync(placeholder, sessionId, token);
             token.ThrowIfCancellationRequested();
+            lock (_gate)
+            {
+                if (_resolutions != null)
+                {
+                    var remaining = MaximumTotalCharacters - _characters;
+                    if (_resolutions.Count >= MaximumEntries || remaining < 3)
+                    {
+                        _truncated = true;
+                    }
+                    else
+                    {
+                        var name = Limit(placeholder, Math.Min(MaximumFieldCharacters - 3, remaining - 3));
+                        var expression = "${" + name + "}";
+                        var value = Limit(resolved, Math.Min(MaximumFieldCharacters, remaining - expression.Length));
+                        var truncated = name.Length != placeholder.Length || value.Length != resolved.Length;
+                        _resolutions.Add(new(expression, value, truncated));
+                        _characters += expression.Length + value.Length;
+                        _truncated |= truncated;
+                    }
+                }
+            }
             return resolved;
+        }
+
+        private static string Limit(string text, int maximum)
+        {
+            if (text.Length <= maximum) return text;
+            var length = maximum;
+            if (length > 0 && char.IsHighSurrogate(text[length - 1])) length--;
+            return text[..length];
         }
     }
 

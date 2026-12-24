@@ -48,15 +48,9 @@ namespace LPS.Infrastructure.Common
 
                 return (TValue)clonedList;
             }
-            else if (SerializationHelper.IsSerializable<TValue>())
-            {
-                // For other reference types without ICloneable, use System.Text.Json for deep copy if serializable
-                return DeepCloneByJson(obj);
-            }
             else
             {
-                // Handle cases where the object is not serializable or doesn't implement ICloneable
-                throw new InvalidOperationException($"Type {obj.GetType().FullName} is not serializable or doesn't implement ICloneable.");
+                return DeepCloneByJson(obj);
             }
         }
 
@@ -65,8 +59,8 @@ namespace LPS.Infrastructure.Common
             if (obj == null)
                 throw new ArgumentNullException(nameof(obj));
 
-            // Serialize the object to JSON
-            string jsonString = JsonSerializer.Serialize(obj, new JsonSerializerOptions
+            var runtimeType = obj.GetType();
+            string jsonString = JsonSerializer.Serialize(obj, runtimeType, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true,
                 PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -74,8 +68,7 @@ namespace LPS.Infrastructure.Common
                 DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault
             });
 
-            // Deserialize the JSON back to a new instance of the object
-            return JsonSerializer.Deserialize<TValue>(jsonString, new JsonSerializerOptions
+            return (TValue)JsonSerializer.Deserialize(jsonString, runtimeType, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true
             });

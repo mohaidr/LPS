@@ -1,6 +1,5 @@
 ﻿using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
-using LPS.Infrastructure.Common;
 using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.Monitoring.EventSources;
 using System;
@@ -37,20 +36,14 @@ namespace LPS.Infrastructure.Monitoring.Metrics
                 snapshot.PageId = MetricId;
             else
                 await variables.PutMetricAsync(roundName, _httpIteration.Name, metricName,
-                    JsonSerializer.Serialize(snapshot, MetricJsonSerializerOptions), token);
+                    JsonSerializer.Serialize(snapshot, snapshot.GetType(), MetricJsonSerializerOptions), token);
             await _metricDataStore.PushAsync(_httpIteration, snapshot, token);
         }
 
         public string Stringify()
         {
-            try
-            {
-                return SerializationHelper.Serialize(Snapshot);
-            }
-            catch (Exception ex)
-            {
-                return string.Empty;
-            }
+            var snapshot = Snapshot ?? throw new InvalidOperationException("Dimension set is empty");
+            return JsonSerializer.Serialize(snapshot, snapshot.GetType(), MetricJsonSerializerOptions);
         }
 
         public async ValueTask<IMetricShapshot> GetSnapshotAsync(CancellationToken token)

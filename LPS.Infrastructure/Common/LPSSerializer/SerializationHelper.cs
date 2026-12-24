@@ -111,7 +111,8 @@ namespace LPS.Infrastructure.Common
                 {
                     CleanDefaultValues(serializableObject);
                 }
-                return JsonSerializer.Serialize(serializableObject, JsonSerializerOptions);
+                return JsonSerializer.Serialize(serializableObject,
+                    serializableObject?.GetType() ?? typeof(T), JsonSerializerOptions);
             }
             catch (Exception ex)
             {
