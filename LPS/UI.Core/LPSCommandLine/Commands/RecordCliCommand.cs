@@ -8,6 +8,7 @@ using System.Threading;
 using System.CommandLine;
 using System.CommandLine.Invocation;
 using LPS.Domain.Common.Interfaces;
+using LPS.Domain.LPSRequest.LPSHttpRequest;
 using LPS.Infrastructure.Common;
 using LPS.UI.Common;
 using LPS.UI.Common.DTOs;
@@ -23,7 +24,7 @@ using static LPS.UI.Core.LPSCommandLine.CommandLineOptions;
 namespace LPS.UI.Core.LPSCommandLine.Commands
 {
     /// <summary>
-    /// `lps record` — launches a browser (Playwright), records the traffic as the user browses,
+    /// `lps record` — launches a browser, records the traffic as the user browses,
     /// filters it, and writes a starting test plan (YAML/JSON). `lps record --install` provisions
     /// the Chromium binaries.
     /// </summary>
@@ -51,9 +52,15 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
 
         private void Setup()
         {
-            _recordCommand = new Command("record", "Record browser traffic via Playwright and generate a test plan");
+            _recordCommand = new Command("record", "Record browser traffic and generate a test plan");
             AddOptionsToCommand(_recordCommand, typeof(LPSRecordCommandOptions));
             _recordCommand.AddArgument(LPSRecordCommandOptions.OutputFileArgument);
+            _recordCommand.AddValidator(result =>
+            {
+                if (result.GetValueForOption(LPSRecordCommandOptions.NativeOption) &&
+                    result.GetValueForOption(LPSRecordCommandOptions.HeadlessOption))
+                    result.ErrorMessage = "Native recording requires a visible browser; --native cannot be combined with --headless.";
+            });
             _rootCliCommand.AddCommand(_recordCommand);
         }
 
@@ -61,6 +68,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
         {
             _recordCommand.SetHandler(async (InvocationContext ctx) =>
             {
+                string? harPath = null;
+                var planSaved = false;
                 try
                 {
                     var parse = ctx.ParseResult;
@@ -76,6 +85,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var planName = !string.IsNullOrWhiteSpace(explicitName) ? explicitName! : DerivePlanName(output);
                     var startUrl = parse.GetValueForOption(LPSRecordCommandOptions.UrlOption);
                     var headless = parse.GetValueForOption(LPSRecordCommandOptions.HeadlessOption);
+                    var native = parse.GetValueForOption(LPSRecordCommandOptions.NativeOption);
+                    var browserName = parse.GetValueForOption(LPSRecordCommandOptions.BrowserOption) ?? "chromium";
                     var ignoreContentTypes = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreContentTypeOption);
                     var ignoreExtensions = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreExtensionOption);
                     var ignoreMethods = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreMethodOption);
@@ -86,21 +97,24 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var ignoreHeaders = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreHeaderOption);
                     var minimalHeaders = parse.GetValueForOption(LPSRecordCommandOptions.MinimalHeadersOption);
 
-                    var harPath = Path.Combine(Path.GetTempPath(), $"lps-record-{Guid.NewGuid():N}.har");
+                    harPath = Path.Combine(Path.GetTempPath(), $"lps-record-{Guid.NewGuid():N}.har");
 
-                    Console.WriteLine("Launching browser... browse your app, then close the browser window or press Enter here to finish.");
+                    Console.WriteLine($"Launching {browserName}{(native ? " in native/manual mode" : "")}... browse your app, then close the browser window or press Enter here to finish.");
 
-                    var recorder = new PlaywrightRecorder();
+                    var recorder = new PlaywrightRecorder(_logger, _runtimeOperationIdProvider);
                     try
                     {
-                        await recorder.RecordAsync(harPath, startUrl, headless, cancellationToken);
+                        await recorder.RecordAsync(harPath, startUrl, headless, browserName, native, cancellationToken);
                     }
                     catch (PlaywrightException pex) when (pex.Message.Contains("Executable doesn't exist", StringComparison.OrdinalIgnoreCase)
                                                           || pex.Message.Contains("playwright install", StringComparison.OrdinalIgnoreCase))
                     {
                         _logger.Log(_runtimeOperationIdProvider.OperationId,
-                            "Playwright browser is not installed. Run 'lps record --install' first, then try again.",
+                            browserName == "chromium"
+                                ? "Playwright browser is not installed. Run 'lps record --install' first, then try again."
+                                : $"The selected browser '{browserName}' could not be launched. Install it normally, or use '--browser chromium' with 'lps record --install'.",
                             LPSLoggingLevel.Error);
+                        ctx.ExitCode = 1;
                         return;
                     }
 
@@ -111,19 +125,12 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                         return;
                     }
 
-                    HarRoot? har;
-                    try
+                    // Cancellation stops recording, not saving the finalized capture.
+                    var json = await File.ReadAllTextAsync(harPath, CancellationToken.None);
+                    var har = JsonSerializer.Deserialize<HarRoot>(json, new JsonSerializerOptions
                     {
-                        var json = await File.ReadAllTextAsync(harPath, cancellationToken);
-                        har = JsonSerializer.Deserialize<HarRoot>(json, new JsonSerializerOptions
-                        {
-                            PropertyNameCaseInsensitive = true
-                        });
-                    }
-                    finally
-                    {
-                        TryDelete(harPath);
-                    }
+                        PropertyNameCaseInsensitive = true
+                    });
 
                     var promptFiles = parse.GetValueForOption(LPSRecordCommandOptions.PromptFilesOption);
                     var append = parse.GetValueForOption(LPSRecordCommandOptions.AppendOption);
@@ -212,6 +219,14 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var newRound = conversion.Plan.Rounds[0];
 
                     var capturedCount = har?.Log?.Entries?.Count ?? 0;
+                    var unsupportedUrlCount = har?.Log?.Entries?.Count(entry =>
+                        !RequestSequenceUrl.IsValidRequestUrl(entry?.Request?.Url)) ?? 0;
+                    if (unsupportedUrlCount > 0)
+                    {
+                        _logger.Log(_runtimeOperationIdProvider.OperationId,
+                            $"Ignored {unsupportedUrlCount} captured request(s) with URLs that LPS cannot replay. The remaining requests keep their recorded order.",
+                            LPSLoggingLevel.Warning);
+                    }
                     var requestCount = newRound.Iterations?.Sum(iteration => iteration.Requests.Count()) ?? 0;
                     if (requestCount == 0)
                     {
@@ -281,7 +296,14 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                         return;
                     }
 
-                    ConfigurationService.SaveConfiguration(output, planToSave);
+                    if (!ConfigurationService.TrySaveConfiguration(output, planToSave))
+                    {
+                        _logger.Log(_runtimeOperationIdProvider.OperationId,
+                            $"Could not save the recorded plan to '{output}'.", LPSLoggingLevel.Error);
+                        ctx.ExitCode = 1;
+                        return;
+                    }
+                    planSaved = true;
 
                     _logger.Log(_runtimeOperationIdProvider.OperationId, summary, LPSLoggingLevel.Information);
                 }
@@ -289,6 +311,22 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                 {
                     _logger.Log(_runtimeOperationIdProvider.OperationId,
                         $"{ex.Message}\r\n{ex.InnerException?.Message}\r\n{ex.StackTrace}", LPSLoggingLevel.Error);
+                    ctx.ExitCode = 1;
+                }
+                finally
+                {
+                    if (harPath != null && File.Exists(harPath))
+                    {
+                        if (planSaved)
+                            TryDelete(harPath);
+                        else
+                        {
+                            ctx.ExitCode = 1;
+                            _logger.Log(_runtimeOperationIdProvider.OperationId,
+                                $"The plan was not saved. Recording preserved at '{harPath}'. This HAR may contain credentials, cookies, and response bodies; keep it private and delete it after recovery.",
+                                LPSLoggingLevel.Warning);
+                        }
+                    }
                 }
             });
         }
@@ -526,10 +564,15 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             return string.IsNullOrWhiteSpace(cleaned) ? "RecordedPlan" : cleaned;
         }
 
-        private static void TryDelete(string path)
+        private void TryDelete(string path)
         {
             try { if (File.Exists(path)) File.Delete(path); }
-            catch { /* best-effort cleanup */ }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.Log(_runtimeOperationIdProvider.OperationId,
+                    $"The plan was saved, but its temporary HAR could not be removed at '{path}': {ex.Message}. It may contain sensitive data; delete it when no longer needed.",
+                    LPSLoggingLevel.Warning);
+            }
         }
     }
 }

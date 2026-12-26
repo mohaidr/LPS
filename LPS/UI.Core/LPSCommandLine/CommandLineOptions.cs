@@ -376,6 +376,11 @@ namespace LPS.UI.Core.LPSCommandLine
         {
             static LPSRecordCommandOptions()
             {
+                BrowserOption.AddValidator(result =>
+                {
+                    if (result.Tokens.Any(token => token.Value is not ("chromium" or "chrome" or "edge")))
+                        result.ErrorMessage = "Recording browser must be chromium, chrome, or edge.";
+                });
                 PlanNameOption.AddAlias("-n");
                 UrlOption.AddAlias("-u");
                 IgnoreContentTypeOption.AddAlias("-ict");
@@ -426,6 +431,16 @@ namespace LPS.UI.Core.LPSCommandLine
             {
                 IsRequired = false
             };
+
+            public static Option<string> BrowserOption { get; } = new Option<string>(
+                "--browser", "Browser to record with: chromium (bundled, default), chrome, or edge (installed)")
+            {
+                IsRequired = false,
+                Arity = ArgumentArity.ExactlyOne
+            };
+
+            public static Option<bool> NativeOption { get; } = new Option<bool>(
+                "--native", () => false, "Use the native/manual recording prototype (Windows, visible browser only)");
 
             public static Option<bool> InstallOption { get; } = new Option<bool>(
                 "--install", () => false, "Install the Playwright Chromium browser and exit")

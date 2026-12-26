@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using LPS.Domain.LPSRequest.LPSHttpRequest;
 using LPS.UI.Core.Recording.Har;
 
 namespace LPS.UI.Core.Recording
@@ -69,7 +70,8 @@ namespace LPS.UI.Core.Recording
 
         public bool ShouldKeep(HarEntry entry)
         {
-            if (entry?.Request?.Url is null || string.IsNullOrWhiteSpace(entry.Request.Method))
+            if (!RequestSequenceUrl.IsValidRequestUrl(entry?.Request?.Url) ||
+                string.IsNullOrWhiteSpace(entry?.Request?.Method))
                 return false;
 
             var host = string.Empty;

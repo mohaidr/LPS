@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using LPS.Domain.LPSSession;
+using LPS.UI.Core.LPSValidators;
 using LPS.UI.Core.Recording;
 using LPS.UI.Core.Recording.Har;
 using Xunit;
@@ -327,6 +328,75 @@ namespace LPS.UnitTest
                 new CaptureFilter(onlyHosts: ["api.example.com"]), "P", new RecordPlanOptions { ThinkTime = true });
 
             Assert.Equal(expected, result.Plan.Rounds[0].Iterations[0].HttpRequests[1].ThinkTime);
+        }
+
+        [Theory]
+        [InlineData("data:application/json,{}")]
+        [InlineData("blob:https://api.example.com/resource")]
+        [InlineData("wss://api.example.com/live")]
+        [InlineData("file:///capture.json")]
+        [InlineData("about:blank")]
+        [InlineData("not a URL")]
+        [InlineData("https://api.example.com\\resource")]
+        [InlineData("//api.example.com/resource")]
+        public void Convert_SkipsUnreplayableUrlsWithoutLosingLaterRequests(string url)
+        {
+            AssertUnreplayableUrlIsSkipped(url);
+        }
+
+        [Fact]
+        public void Convert_SkipsHttpUrlsBeyondTheSupportedUriLength()
+        {
+            AssertUnreplayableUrlIsSkipped("https://api.example.com/collect?value=" + new string('a', 70000));
+        }
+
+        private static void AssertUnreplayableUrlIsSkipped(string url)
+        {
+            var start = DateTimeOffset.UtcNow;
+            HarEntry entry(string requestUrl, int offset, int time) => new()
+            {
+                ResourceType = "fetch", StartedDateTime = start.AddMilliseconds(offset), Time = time,
+                Request = new() { Method = "GET", Url = requestUrl }
+            };
+            var har = new HarRoot
+            {
+                Log = new()
+                {
+                    Entries =
+                    [
+                        entry("https://api.example.com/first", 0, 100),
+                        entry(url, 200, 1000),
+                        entry("https://api.example.com/last", 500, 0)
+                    ]
+                }
+            };
+
+            var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P",
+                new RecordPlanOptions { ThinkTime = true });
+            var pages = Assert.Single(Assert.Single(result.Plan.Rounds).Iterations).HttpRequests;
+
+            Assert.Equal(new[] { "https://api.example.com/first", "https://api.example.com/last" },
+                pages.Select(page => page.URL));
+            Assert.Equal("400", pages[1].ThinkTime);
+            Assert.True(new PlanValidator(result.Plan).Validate().IsValid);
+        }
+
+        [Theory]
+        [InlineData("/api/resource")]
+        [InlineData("${BaseUrl}/api/resource")]
+        public void Convert_PreservesSupportedPathsAndBindings(string url)
+        {
+            var har = new HarRoot
+            {
+                Log = new()
+                {
+                    Entries = [new() { ResourceType = "fetch", Request = new() { Method = "GET", Url = url } }]
+                }
+            };
+
+            var result = new HarToPlanConverter().Convert(har, new CaptureFilter(), "P");
+
+            Assert.Equal(url, Assert.Single(Assert.Single(Assert.Single(result.Plan.Rounds).Iterations).HttpRequests).URL);
         }
 
         private static HarRoot HarWithHeaders(params (string Name, string Value)[] headers)

@@ -1,9 +1,76 @@
+using System.CommandLine;
+using LPS.Domain.Common.Interfaces;
 using LPS.UI.Core.LPSCommandLine;
+using LPS.UI.Core.LPSCommandLine.Commands;
+using Moq;
 
 namespace LPS.UnitTest
 {
     public class CommandLineManagerTests
     {
+        [Theory]
+        [InlineData(null, null)]
+        [InlineData("chromium", "chromium")]
+        [InlineData("chrome", "chrome")]
+        [InlineData("edge", "edge")]
+        public void RecordCommand_ParsesBrowserAndPreservesExistingArguments(string? browser, string? expected)
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+            var args = new List<string> { "record", "recording.yaml", "--url", "https://example.test", "--only-host", "example.test" };
+            if (browser != null) args.AddRange(["--browser", browser]);
+
+            var result = root.Parse(args.ToArray());
+
+            Assert.Empty(result.Errors);
+            Assert.Equal(expected, result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.BrowserOption));
+            Assert.Equal("recording.yaml", result.GetValueForArgument(CommandLineOptions.LPSRecordCommandOptions.OutputFileArgument));
+            Assert.Equal("https://example.test", result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.UrlOption));
+            Assert.Equal(["example.test"], result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.OnlyHostOption));
+        }
+
+        [Theory]
+        [InlineData("firefox")]
+        [InlineData("msedge")]
+        [InlineData("--headless")]
+        [InlineData(null)]
+        public void RecordCommand_RejectsUnsupportedOrMissingBrowser(string? value)
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+
+            var result = root.Parse(value == null ? ["record", "--browser"] : ["record", "--browser", value]);
+
+            Assert.NotEmpty(result.Errors);
+        }
+
+        [Theory]
+        [InlineData("chromium")]
+        [InlineData("chrome")]
+        [InlineData("edge")]
+        public void RecordCommand_AllowsNativeRecordingWithSelectedBrowser(string browser)
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+
+            var result = root.Parse(["record", "recording.yaml", "--native", "--browser", browser]);
+
+            Assert.Empty(result.Errors);
+            Assert.True(result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.NativeOption));
+            Assert.Equal(browser, result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.BrowserOption));
+        }
+
+        [Fact]
+        public void RecordCommand_RejectsNativeHeadlessCombination()
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+
+            var result = root.Parse(["record", "--native", "--headless"]);
+
+            Assert.Contains(result.Errors, error => error.Message.Contains("--native cannot be combined with --headless"));
+        }
+
         [Theory]
         [InlineData("--version")]
         [InlineData("--help")]

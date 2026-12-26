@@ -39,6 +39,11 @@ namespace LPS.UI.Core.Services
 
         public static void SaveConfiguration<T>(string configFile, T @object)
         {
+            TrySaveConfiguration(configFile, @object);
+        }
+
+        public static bool TrySaveConfiguration<T>(string configFile, T @object)
+        {
             if (string.IsNullOrWhiteSpace(configFile))
             {
                 throw new ArgumentException("Configuration file path cannot be null or empty.", nameof(configFile));
@@ -71,10 +76,13 @@ namespace LPS.UI.Core.Services
                 {
                     throw new InvalidOperationException("Unsupported file format. Please use a .json or .yaml/.yml file.");
                 }
+
+                return true;
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"Error saving configuration: {ex.Message}");
+                return false;
             }
         }
     }
