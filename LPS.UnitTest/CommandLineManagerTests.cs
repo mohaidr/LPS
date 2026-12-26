@@ -24,6 +24,7 @@ namespace LPS.UnitTest
 
             Assert.Empty(result.Errors);
             Assert.Equal(expected, result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.BrowserOption));
+            Assert.False(result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.EnableAutomationOption));
             Assert.Equal("recording.yaml", result.GetValueForArgument(CommandLineOptions.LPSRecordCommandOptions.OutputFileArgument));
             Assert.Equal("https://example.test", result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.UrlOption));
             Assert.Equal(["example.test"], result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.OnlyHostOption));
@@ -69,6 +70,33 @@ namespace LPS.UnitTest
             var result = root.Parse(["record", "--native", "--headless"]);
 
             Assert.Contains(result.Errors, error => error.Message.Contains("--native cannot be combined with --headless"));
+        }
+
+        [Theory]
+        [InlineData("chromium")]
+        [InlineData("chrome")]
+        [InlineData("edge")]
+        public void RecordCommand_AllowsEnablingAutomationReportingWithSelectedBrowser(string browser)
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+
+            var result = root.Parse(["record", "recording.yaml", "--enable-automation", "--browser", browser]);
+
+            Assert.Empty(result.Errors);
+            Assert.True(result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.EnableAutomationOption));
+            Assert.Equal(browser, result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.BrowserOption));
+        }
+
+        [Fact]
+        public void RecordCommand_RejectsEnablingAutomationReportingWithNativeRecording()
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+
+            var result = root.Parse(["record", "--native", "--enable-automation"]);
+
+            Assert.Contains(result.Errors, error => error.Message.Contains("cannot be combined with --native"));
         }
 
         [Theory]

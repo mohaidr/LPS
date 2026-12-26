@@ -16,10 +16,12 @@ namespace LPS.UI.Core.Recording
     internal sealed class PlaywrightRecorder(ILogger logger, IRuntimeOperationIdProvider operation)
     {
         public async Task RecordAsync(string harPath, string? startUrl, bool headless, string browserName, bool native,
-            CancellationToken cancellationToken)
+            bool enableAutomation, CancellationToken cancellationToken)
         {
             if (native && headless)
                 throw new ArgumentException("Native recording requires a visible browser.", nameof(headless));
+            if (native && enableAutomation)
+                throw new ArgumentException("Automation reporting applies to Playwright recording, not native recording.", nameof(enableAutomation));
             var channel = browserName switch
             {
                 "chromium" => null,
@@ -35,7 +37,9 @@ namespace LPS.UI.Core.Recording
             await using var browser = nativeSession?.Browser ?? await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
             {
                 Headless = headless,
-                Channel = channel
+                Channel = channel,
+                IgnoreDefaultArgs = ["--enable-automation"],
+                Args = enableAutomation ? ["--enable-automation"] : ["--disable-blink-features=AutomationControlled"]
             });
 
             try

@@ -60,6 +60,9 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                 if (result.GetValueForOption(LPSRecordCommandOptions.NativeOption) &&
                     result.GetValueForOption(LPSRecordCommandOptions.HeadlessOption))
                     result.ErrorMessage = "Native recording requires a visible browser; --native cannot be combined with --headless.";
+                else if (result.GetValueForOption(LPSRecordCommandOptions.NativeOption) &&
+                    result.GetValueForOption(LPSRecordCommandOptions.EnableAutomationOption))
+                    result.ErrorMessage = "--enable-automation applies to Playwright recording and cannot be combined with --native.";
             });
             _rootCliCommand.AddCommand(_recordCommand);
         }
@@ -86,6 +89,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var startUrl = parse.GetValueForOption(LPSRecordCommandOptions.UrlOption);
                     var headless = parse.GetValueForOption(LPSRecordCommandOptions.HeadlessOption);
                     var native = parse.GetValueForOption(LPSRecordCommandOptions.NativeOption);
+                    var enableAutomation = parse.GetValueForOption(LPSRecordCommandOptions.EnableAutomationOption);
                     var browserName = parse.GetValueForOption(LPSRecordCommandOptions.BrowserOption) ?? "chromium";
                     var ignoreContentTypes = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreContentTypeOption);
                     var ignoreExtensions = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreExtensionOption);
@@ -104,7 +108,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var recorder = new PlaywrightRecorder(_logger, _runtimeOperationIdProvider);
                     try
                     {
-                        await recorder.RecordAsync(harPath, startUrl, headless, browserName, native, cancellationToken);
+                        await recorder.RecordAsync(harPath, startUrl, headless, browserName, native, enableAutomation, cancellationToken);
                     }
                     catch (PlaywrightException pex) when (pex.Message.Contains("Executable doesn't exist", StringComparison.OrdinalIgnoreCase)
                                                           || pex.Message.Contains("playwright install", StringComparison.OrdinalIgnoreCase))

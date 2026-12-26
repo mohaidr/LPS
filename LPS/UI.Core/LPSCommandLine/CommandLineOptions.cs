@@ -442,6 +442,9 @@ namespace LPS.UI.Core.LPSCommandLine
             public static Option<bool> NativeOption { get; } = new Option<bool>(
                 "--native", () => false, "Use the native/manual recording prototype (Windows, visible browser only)");
 
+            public static Option<bool> EnableAutomationOption { get; } = new Option<bool>(
+                "--enable-automation", () => false, "Enable Chromium automation reporting (navigator.webdriver=true); recording remains active either way");
+
             public static Option<bool> InstallOption { get; } = new Option<bool>(
                 "--install", () => false, "Install the Playwright Chromium browser and exit")
             {
