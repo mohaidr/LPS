@@ -93,6 +93,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var onlyHosts = parse.GetValueForOption(LPSRecordCommandOptions.OnlyHostOption);
                     var ignoreHosts = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreHostOption);
                     var ignorePaths = parse.GetValueForOption(LPSRecordCommandOptions.IgnorePathOption);
+                    var ignorePathStartsWith = parse.GetValueForOption(LPSRecordCommandOptions.IgnorePathStartsWithOption);
                     var ignoreHeaders = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreHeaderOption);
                     var minimalHeaders = parse.GetValueForOption(LPSRecordCommandOptions.MinimalHeadersOption);
 
@@ -213,7 +214,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
 
                     var filter = new CaptureFilter(
                         ignoreContentTypes, ignoreExtensions, ignoreMethods, ignoreResourceTypes,
-                        onlyHosts, ignoreHosts, ignorePaths, ignoreHeaders, minimalHeaders);
+                        onlyHosts, ignoreHosts, ignorePaths, ignoreHeaders, minimalHeaders,
+                        ignorePathStartsWith: ignorePathStartsWith);
                     var conversion = new HarToPlanConverter().Convert(har ?? new HarRoot(), filter, planName, shape);
                     var newRound = conversion.Plan.Rounds[0];
 

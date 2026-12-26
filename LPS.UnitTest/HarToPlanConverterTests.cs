@@ -331,6 +331,60 @@ namespace LPS.UnitTest
         }
 
         [Theory]
+        [InlineData("https://www.noon.com/_vs/st/mp-identity-api-configs/configs", false)]
+        [InlineData("https://www.noon.com/_svc/order/session/get", false)]
+        [InlineData("https://www.noon.com/_VS/configs", false)]
+        [InlineData("https://www.noon.com/api/_vs/configs", true)]
+        [InlineData("https://www.noon.com/products?next=/_vs/configs", true)]
+        [InlineData("https://www.noon.com/_vs-other/configs", true)]
+        [InlineData("/_vs/configs", false)]
+        [InlineData("/products?next=/_vs/configs", true)]
+        public void CaptureFilter_PathPrefixesMatchOnlyTheStartOfThePath(string url, bool keep)
+        {
+            var filter = new CaptureFilter(ignorePathStartsWith: ["  /_vs/  ", "/_svc/", "", " "]);
+            var entry = new HarEntry { Request = new() { Method = "GET", Url = url }, ResourceType = "fetch" };
+
+            Assert.Equal(keep, filter.ShouldKeep(entry));
+        }
+
+        [Fact]
+        public void Convert_CombinesPathPrefixesAndSubstringsWithoutLosingOrderOrPacing()
+        {
+            var start = DateTimeOffset.UtcNow;
+            HarEntry entry(string path, int offset, string method = "GET") => new()
+            {
+                ResourceType = "fetch", StartedDateTime = start.AddMilliseconds(offset), Time = 100,
+                Request = new() { Method = method, Url = "https://www.noon.com" + path }
+            };
+            var har = new HarRoot
+            {
+                Log = new()
+                {
+                    Entries =
+                    [
+                        entry("/products", 0),
+                        entry("/_vs/st/mp-identity-api-configs/configs", 1000),
+                        entry("/_svc/telemetry/events", 2000),
+                        entry("/api/events?name=adserver-api", 3000),
+                        entry("/cart", 4000, "POST"),
+                        entry("/checkout", 5000)
+                    ]
+                }
+            };
+            var filter = new CaptureFilter(ignorePaths: ["adserver-api"], ignorePathStartsWith: ["/_vs/", "/_svc/"]);
+
+            var result = new HarToPlanConverter().Convert(har, filter, "P", new RecordPlanOptions { ThinkTime = true });
+            var pages = Assert.Single(Assert.Single(result.Plan.Rounds).Iterations).HttpRequests;
+
+            Assert.Equal(new[] { "https://www.noon.com/products", "https://www.noon.com/cart", "https://www.noon.com/checkout" },
+                pages.Select(page => page.URL));
+            Assert.Equal("POST", pages[1].HttpMethod);
+            Assert.Equal("3900", pages[1].ThinkTime);
+            Assert.Equal("900", pages[2].ThinkTime);
+            Assert.True(new PlanValidator(result.Plan).Validate().IsValid);
+        }
+
+        [Theory]
         [InlineData("data:application/json,{}")]
         [InlineData("blob:https://api.example.com/resource")]
         [InlineData("wss://api.example.com/live")]

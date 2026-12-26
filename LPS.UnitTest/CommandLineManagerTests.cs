@@ -59,6 +59,39 @@ namespace LPS.UnitTest
         }
 
         [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RecordCommand_ParsesMultiplePathPrefixesAndSubstrings(bool outputProvided)
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+            var args = new List<string> { "record" };
+            if (outputProvided) args.Add("recording.yaml");
+            args.AddRange(["--ignore-path-starts-with", "/_vs/", "/_svc/", "--ignore-path", "adserver-api", "/akam/"]);
+
+            var result = root.Parse(args.ToArray());
+
+            Assert.Empty(result.Errors);
+            Assert.Equal(["/_vs/", "/_svc/"],
+                result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.IgnorePathStartsWithOption));
+            Assert.Equal(["adserver-api", "/akam/"],
+                result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.IgnorePathOption));
+            Assert.Equal(outputProvided ? "recording.yaml" : "RecordedPlan.yaml",
+                result.GetValueForArgument(CommandLineOptions.LPSRecordCommandOptions.OutputFileArgument));
+        }
+
+        [Fact]
+        public void RecordCommand_RejectsMissingPathPrefix()
+        {
+            var root = new RootCommand();
+            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
+
+            var result = root.Parse(["record", "recording.yaml", "--ignore-path-starts-with"]);
+
+            Assert.Contains(result.Errors, error => error.Message.Contains("--ignore-path-starts-with"));
+        }
+
+        [Theory]
         [InlineData("chromium")]
         [InlineData("chrome")]
         [InlineData("edge")]

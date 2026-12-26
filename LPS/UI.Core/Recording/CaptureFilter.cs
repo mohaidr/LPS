@@ -39,6 +39,7 @@ namespace LPS.UI.Core.Recording
         private readonly HashSet<string> _onlyHosts;
         private readonly HashSet<string> _ignoreHosts;
         private readonly List<string> _ignorePaths;
+        private readonly HashSet<string> _ignorePathStartsWith;
         private readonly List<string> _ignoreHeaderPatterns;
         private readonly bool _minimalHeaders;
 
@@ -51,7 +52,8 @@ namespace LPS.UI.Core.Recording
             IEnumerable<string>? ignoreHosts = null,
             IEnumerable<string>? ignorePaths = null,
             IEnumerable<string>? ignoreHeaders = null,
-            bool minimalHeaders = false)
+            bool minimalHeaders = false,
+            IEnumerable<string>? ignorePathStartsWith = null)
         {
             _ignoreResourceTypes = ToLowerSet(DefaultIgnoreResourceTypes.Concat(ignoreResourceTypes ?? Enumerable.Empty<string>()));
             _ignoreMethods = ToLowerSet(ignoreMethods ?? Enumerable.Empty<string>());
@@ -61,6 +63,7 @@ namespace LPS.UI.Core.Recording
             _onlyHosts = NormalizeHosts(onlyHosts);
             _ignoreHosts = NormalizeHosts(ignoreHosts);
             _ignorePaths = ToLowerSet(DefaultIgnorePaths.Concat(ignorePaths ?? Enumerable.Empty<string>())).ToList();
+            _ignorePathStartsWith = ToLowerSet(ignorePathStartsWith ?? Enumerable.Empty<string>());
             _ignoreHeaderPatterns = (ignoreHeaders ?? Enumerable.Empty<string>())
                 .Where(h => !string.IsNullOrWhiteSpace(h))
                 .Select(h => h.Trim().ToLowerInvariant())
@@ -75,11 +78,19 @@ namespace LPS.UI.Core.Recording
                 return false;
 
             var host = string.Empty;
+            var path = entry.Request.Url;
             var pathAndQuery = entry.Request.Url;
             if (Uri.TryCreate(entry.Request.Url, UriKind.Absolute, out var uri))
             {
                 host = uri.Host.ToLowerInvariant();
-                pathAndQuery = uri.AbsolutePath + uri.Query;
+                path = uri.AbsolutePath;
+                pathAndQuery = path + uri.Query;
+            }
+            else
+            {
+                var suffix = path.IndexOfAny(['?', '#']);
+                if (suffix >= 0)
+                    path = path[..suffix];
             }
             pathAndQuery = pathAndQuery.ToLowerInvariant();
 
@@ -92,6 +103,9 @@ namespace LPS.UI.Core.Recording
 
             // Path denylist: drop by URL path/query substring (e.g. /cdn-cgi/, /collect).
             if (_ignorePaths.Any(p => pathAndQuery.Contains(p)))
+                return false;
+
+            if (_ignorePathStartsWith.Any(prefix => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
                 return false;
 
             var method = entry.Request.Method.Trim().ToLowerInvariant();

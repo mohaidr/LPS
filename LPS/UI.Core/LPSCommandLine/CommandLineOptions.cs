@@ -563,6 +563,14 @@ namespace LPS.UI.Core.LPSCommandLine
                 AllowMultipleArgumentsPerToken = true
             };
 
+            public static Option<IList<string>> IgnorePathStartsWithOption { get; } = new Option<IList<string>>(
+                "--ignore-path-starts-with", "Drop requests whose URL path starts with any of these prefixes (case-insensitive; excludes the query)")
+            {
+                IsRequired = false,
+                Arity = ArgumentArity.OneOrMore,
+                AllowMultipleArgumentsPerToken = true
+            };
+
             public static Option<IList<string>> IgnoreHeaderOption { get; } = new Option<IList<string>>(
                 "--ignore-header", "Drop request header(s) by exact name, or by prefix with a trailing '*' (e.g. cookie sec-*)")
             {
