@@ -46,30 +46,16 @@ namespace LPS.UnitTest
         }
 
         [Theory]
-        [InlineData("chromium")]
-        [InlineData("chrome")]
-        [InlineData("edge")]
-        public void RecordCommand_AllowsNativeRecordingWithSelectedBrowser(string browser)
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RecordCommand_RejectsRemovedNativeOption(bool outputProvided)
         {
             var root = new RootCommand();
             _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
 
-            var result = root.Parse(["record", "recording.yaml", "--native", "--browser", browser]);
+            var result = root.Parse(outputProvided ? ["record", "recording.yaml", "--native"] : ["record", "--native"]);
 
-            Assert.Empty(result.Errors);
-            Assert.True(result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.NativeOption));
-            Assert.Equal(browser, result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.BrowserOption));
-        }
-
-        [Fact]
-        public void RecordCommand_RejectsNativeHeadlessCombination()
-        {
-            var root = new RootCommand();
-            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
-
-            var result = root.Parse(["record", "--native", "--headless"]);
-
-            Assert.Contains(result.Errors, error => error.Message.Contains("--native cannot be combined with --headless"));
+            Assert.Contains(result.Errors, error => error.Message.Contains("--native"));
         }
 
         [Theory]
@@ -86,17 +72,6 @@ namespace LPS.UnitTest
             Assert.Empty(result.Errors);
             Assert.True(result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.EnableAutomationOption));
             Assert.Equal(browser, result.GetValueForOption(CommandLineOptions.LPSRecordCommandOptions.BrowserOption));
-        }
-
-        [Fact]
-        public void RecordCommand_RejectsEnablingAutomationReportingWithNativeRecording()
-        {
-            var root = new RootCommand();
-            _ = new RecordCliCommand(root, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>());
-
-            var result = root.Parse(["record", "--native", "--enable-automation"]);
-
-            Assert.Contains(result.Errors, error => error.Message.Contains("cannot be combined with --native"));
         }
 
         [Theory]

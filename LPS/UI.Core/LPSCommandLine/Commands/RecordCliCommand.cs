@@ -57,12 +57,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
             _recordCommand.AddArgument(LPSRecordCommandOptions.OutputFileArgument);
             _recordCommand.AddValidator(result =>
             {
-                if (result.GetValueForOption(LPSRecordCommandOptions.NativeOption) &&
-                    result.GetValueForOption(LPSRecordCommandOptions.HeadlessOption))
-                    result.ErrorMessage = "Native recording requires a visible browser; --native cannot be combined with --headless.";
-                else if (result.GetValueForOption(LPSRecordCommandOptions.NativeOption) &&
-                    result.GetValueForOption(LPSRecordCommandOptions.EnableAutomationOption))
-                    result.ErrorMessage = "--enable-automation applies to Playwright recording and cannot be combined with --native.";
+                if (result.GetValueForArgument(LPSRecordCommandOptions.OutputFileArgument) == "--native")
+                    result.ErrorMessage = "--native has been removed. Record without it; use --enable-automation only when automation reporting is needed.";
             });
             _rootCliCommand.AddCommand(_recordCommand);
         }
@@ -88,7 +84,6 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     var planName = !string.IsNullOrWhiteSpace(explicitName) ? explicitName! : DerivePlanName(output);
                     var startUrl = parse.GetValueForOption(LPSRecordCommandOptions.UrlOption);
                     var headless = parse.GetValueForOption(LPSRecordCommandOptions.HeadlessOption);
-                    var native = parse.GetValueForOption(LPSRecordCommandOptions.NativeOption);
                     var enableAutomation = parse.GetValueForOption(LPSRecordCommandOptions.EnableAutomationOption);
                     var browserName = parse.GetValueForOption(LPSRecordCommandOptions.BrowserOption) ?? "chromium";
                     var ignoreContentTypes = parse.GetValueForOption(LPSRecordCommandOptions.IgnoreContentTypeOption);
@@ -103,12 +98,12 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
 
                     harPath = Path.Combine(Path.GetTempPath(), $"lps-record-{Guid.NewGuid():N}.har");
 
-                    Console.WriteLine($"Launching {browserName}{(native ? " in native/manual mode" : "")}... browse your app, then close the browser window or press Enter here to finish.");
+                    Console.WriteLine($"Launching {browserName}... browse your app, then close the browser window or press Enter here to finish.");
 
                     var recorder = new PlaywrightRecorder(_logger, _runtimeOperationIdProvider);
                     try
                     {
-                        await recorder.RecordAsync(harPath, startUrl, headless, browserName, native, enableAutomation, cancellationToken);
+                        await recorder.RecordAsync(harPath, startUrl, headless, browserName, enableAutomation, cancellationToken);
                     }
                     catch (PlaywrightException pex) when (pex.Message.Contains("Executable doesn't exist", StringComparison.OrdinalIgnoreCase)
                                                           || pex.Message.Contains("playwright install", StringComparison.OrdinalIgnoreCase))
