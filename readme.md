@@ -32,13 +32,18 @@ dotnet tool install --global lps
 
 ✅ **Requirement:**
 
-Install the [.NET 8 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) before installing LPS as a global tool.
+Install the [.NET 11 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/11.0) before installing LPS as a global tool.
 
 After installation, you can run LPS from anywhere using:
 
 ```bash
 lps --version
 ```
+
+When developing this checkout on Windows, run `dotnet build LPS\LPS.sln -c Debug`
+and open a new VS Code terminal. The workspace puts the local .NET 11 Debug
+build first on `PATH` in new terminals. Stop any existing Workspace host before
+starting a different build; otherwise `lps ui` reuses the running host.
 
 ---
 

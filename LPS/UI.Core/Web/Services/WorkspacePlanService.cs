@@ -40,7 +40,8 @@ public sealed class WorkspacePlanService : IWorkspacePlanService, IDisposable
             ?? throw new InvalidDataException("The saved plan is empty.");
     }
 
-    public async Task<WorkspacePlan> SaveAsync(Guid? id, PlanDto plan, CancellationToken token)
+    public async Task<WorkspacePlan> SaveAsync(Guid? id, PlanDto plan, CancellationToken token,
+        IReadOnlyList<WorkspaceDisabledHeaders>? disabledHeaders = null)
     {
         if (plan.Rounds == null || plan.Iterations == null || plan.Variables == null || plan.Environments == null
             || plan.Rounds.Any(round => round == null || round.Iterations == null || round.ReferencedIterations == null
@@ -59,11 +60,13 @@ public sealed class WorkspacePlanService : IWorkspacePlanService, IDisposable
             validation.Errors.Add(new ValidationFailure("Rounds", "Add at least one request to the plan."));
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
+        ValidateDisabledHeaders(plan, disabledHeaders);
         await _gate.WaitAsync(token);
         try
         {
             if (id.HasValue) await GetAsync(id.Value, token);
-            var saved = new WorkspacePlan(id ?? Guid.NewGuid(), DateTimeOffset.UtcNow, plan);
+            var saved = new WorkspacePlan(id ?? Guid.NewGuid(), DateTimeOffset.UtcNow, plan,
+                DisabledHeaders: disabledHeaders is { Count: > 0 } ? disabledHeaders : null);
             var path = Path.Combine(_directory, $"{saved.Id}.json");
             await _metadata.GetPlanCollectionAsync(saved.Id, token);
             await WorkspaceJsonFile.WriteAsync(path, saved, JsonOptions, token);
@@ -71,6 +74,30 @@ public sealed class WorkspacePlanService : IWorkspacePlanService, IDisposable
             return saved with { CollectionId = await _metadata.GetPlanCollectionAsync(saved.Id, token) };
         }
         finally { _gate.Release(); }
+    }
+
+    private static void ValidateDisabledHeaders(PlanDto plan, IReadOnlyList<WorkspaceDisabledHeaders>? groups)
+    {
+        if (groups == null) return;
+        var requests = new HashSet<(int?, int, int?)>();
+        foreach (var group in groups)
+        {
+            if (group?.Headers == null || !requests.Add((group.RoundIndex, group.IterationIndex, group.RequestIndex)))
+                throw new ArgumentException("Disabled headers must belong to one request each.");
+            var iterations = group.RoundIndex is int round ? plan.Rounds.ElementAtOrDefault(round)?.Iterations : plan.Iterations;
+            var iteration = iterations?.ElementAtOrDefault(group.IterationIndex);
+            var request = group.RequestIndex is int page
+                ? iteration?.HttpRequests?.ElementAtOrDefault(page)
+                : iteration?.HttpRequests == null ? iteration?.HttpRequest : null;
+            if (request == null)
+                throw new ArgumentException("Disabled headers refer to a request that is not in the plan.");
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (request.HttpHeaders != null) names.UnionWith(request.HttpHeaders.Keys);
+            foreach (var (name, value) in group.Headers)
+                if (string.IsNullOrWhiteSpace(name) || value == null || !names.Add(name))
+                    throw new ArgumentException("Disabled headers need names and values and cannot duplicate another header in the same request.");
+        }
     }
 
     public async Task DeleteAsync(Guid id, CancellationToken token)

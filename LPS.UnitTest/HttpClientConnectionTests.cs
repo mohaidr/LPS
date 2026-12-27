@@ -1,13 +1,11 @@
+using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Security;
 using System.Net.Sockets;
-using System.Reflection;
-using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Text;
 using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
+using LPS.Domain.LPSRequest.LPSHttpRequest;
 using LPS.Infrastructure.Caching;
 using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.LPSClients;
@@ -15,148 +13,157 @@ using LPS.Infrastructure.LPSClients.CachService;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.Infrastructure.LPSClients.ResponseService;
 using LPS.Infrastructure.LPSClients.SessionManager;
+using LPS.Infrastructure.Monitoring.Hosts;
+using LPS.Infrastructure.Monitoring.Metrics;
 using LPS.Infrastructure.VariableServices.GlobalVariableManager;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Moq;
+using HttpRequest = LPS.Domain.HttpRequest;
+using HttpResponse = LPS.Domain.HttpResponse;
+using ILogger = LPS.Domain.Common.Interfaces.ILogger;
 
 namespace LPS.UnitTest;
 
 public class HttpClientConnectionTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task TlsFailureOrCancellation_ClosesTheConnectionBeforeClientDisposal(bool cancel)
+    [InlineData(false, "HTTP/1.1")]
+    [InlineData(true, "HTTP/2")]
+    public async Task Send_UsesPlatformTimingsOnTheFirstRequestOnly(bool https, string expectedProtocol)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        using var service = CreateService();
-        using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"https://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/");
-        var connecting = ConnectAsync(service, request, cancellation.Token);
-        using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
-        var network = peer.GetStream();
-        var header = new byte[5];
-        await network.ReadExactlyAsync(header, deadline.Token);
-        Assert.Equal(0x16, header[0]);
-        await network.ReadExactlyAsync(new byte[(header[3] << 8) | header[4]], deadline.Token);
-
-        if (cancel)
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var serverCertificate = https ? CreateCertificate() : null;
+        using var clientCertificate = https ? CreateCertificate() : null;
+        var requests = new ConcurrentQueue<(string Method, string Protocol, string Connection, bool TraceHeader, string? Certificate)>();
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint =>
         {
-            cancellation.Cancel();
-            var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connecting);
-            Assert.Equal(cancellation.Token, failure.CancellationToken);
-        }
-        else
+            endpoint.Protocols = https ? HttpProtocols.Http1AndHttp2 : HttpProtocols.Http1;
+            if (serverCertificate is not null)
+                endpoint.UseHttps(serverCertificate, tls =>
+                {
+                    tls.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
+                    tls.ClientCertificateValidation = (certificate, _, _) => certificate.Thumbprint == clientCertificate!.Thumbprint;
+                    tls.OnAuthenticate = (_, _) => Thread.Sleep(125);
+                });
+        }));
+        await using var app = builder.Build();
+        app.Run(async context =>
         {
-            // A fatal handshake_failure alert rejects TLS without closing the server's socket.
-            await network.WriteAsync(new byte[] { 0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28 }, deadline.Token);
-            await Assert.ThrowsAsync<AuthenticationException>(() => connecting);
-        }
+            requests.Enqueue((context.Request.Method, context.Request.Protocol, context.Connection.Id,
+                context.Request.Headers.ContainsKey("traceparent"), context.Connection.ClientCertificate?.Thumbprint));
+            await context.Response.WriteAsync("OK", context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
 
-        await AssertPeerClosedAsync(network);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SuccessfulRequests_ReuseTheConnectionUntilClientDisposal(bool https)
-    {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        using var service = CreateService();
-        var client = GetClient(service);
-        var address = $"{(https ? "https" : "http")}://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}";
-        var sending = client.GetStringAsync($"{address}/first", deadline.Token);
-        using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
-        using var key = RSA.Create(2048);
-        var certificateRequest = new CertificateRequest("CN=localhost", key,
-            HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
-        using var generated = certificateRequest.CreateSelfSigned(
-            DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
-        using var certificate = new X509Certificate2(generated.Export(X509ContentType.Pfx));
-        using Stream server = https ? new SslStream(peer.GetStream()) : peer.GetStream();
-        if (server is SslStream tls)
-            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        var config = HttpClientConfiguration.GetDefaultInstance();
+        using var handler = HttpClientTransportFactory.CreateHandler(config, new CookieContainer(), clientCertificate);
+        handler.UseProxy = false;
+        if (serverCertificate is not null)
+        {
+            var policy = new X509ChainPolicy
             {
-                ServerCertificate = certificate
-            }, deadline.Token);
-
-        using var reader = new StreamReader(server, leaveOpen: true);
-        foreach (var page in new[] { "first", "second" })
-        {
-            Assert.StartsWith($"GET /{page} HTTP/1.1", await reader.ReadLineAsync(deadline.Token));
-            while (!string.IsNullOrEmpty(await reader.ReadLineAsync(deadline.Token))) { }
-            await server.WriteAsync(Encoding.ASCII.GetBytes(
-                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nOK"), deadline.Token);
-            Assert.Equal("OK", await sending);
-            if (page == "first")
-                sending = client.GetStringAsync($"{address}/second", deadline.Token);
+                TrustMode = X509ChainTrustMode.CustomRootTrust,
+                RevocationMode = X509RevocationMode.NoCheck
+            };
+            policy.CustomTrustStore.Add(serverCertificate);
+            handler.SslOptions.CertificateChainPolicy = policy;
         }
+        using var transport = new HttpClient(handler);
+        var logger = Mock.Of<ILogger>();
+        var operation = Mock.Of<IRuntimeOperationIdProvider>();
+        var messageService = new Mock<IMessageService>();
+        messageService.Setup(messages => messages.BuildAsync(It.IsAny<HttpRequest>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((HttpRequest request, string _, CancellationToken _) =>
+                (MessageService.CreateRequestMessage(request.Url.Url, request.HttpMethod, request.HttpVersion, false), 0L));
+        var processor = new Mock<IResponseProcessingService>();
+        processor.Setup(service => service.ProcessResponseAsync(It.IsAny<HttpResponseMessage>(), It.IsAny<HttpRequest>(),
+                It.IsAny<bool>(), It.IsAny<string>(), It.IsAny<HostKey>(), It.IsAny<CancellationToken>(), It.IsAny<BoundedBodyBuffer>()))
+            .Returns(async (HttpResponseMessage result, HttpRequest request, bool _, string _, HostKey _,
+                CancellationToken token, BoundedBodyBuffer _) =>
+            {
+                Assert.Equal("OK", await result.Content.ReadAsStringAsync(token));
+                return (new HttpResponse.SetupCommand
+                {
+                    HttpRequestId = request.Id, StatusCode = result.StatusCode, IsSuccessStatusCode = result.IsSuccessStatusCode
+                }, 0d, TimeSpan.FromMilliseconds(1));
+            });
+        var timings = new Dictionary<DurationMetricType, double>();
+        var metrics = new Mock<IMetricsService>();
+        metrics.Setup(service => service.TryUpdateDurationMetricAsync(It.IsAny<Guid>(), It.IsAny<DurationMetricType>(),
+                It.IsAny<double>(), It.IsAny<CancellationToken>()))
+            .Callback<Guid, DurationMetricType, double, CancellationToken>((_, type, value, _) => timings.Add(type, value))
+            .Returns(new ValueTask<bool>(true));
+        using var client = new HttpClientService(config, logger, operation,
+            Mock.Of<ICacheService<string>>(), Mock.Of<ICacheService<IHttpResponseVariableHolder>>(), Mock.Of<ISessionManager>(),
+            messageService.Object, metrics.Object, Mock.Of<IHostMetricsService>(), processor.Object,
+            Mock.Of<IVariableManager>(), Mock.Of<IPlaceholderResolverService>(), transport);
+        var page = new HttpRequest(new HttpRequest.SetupCommand
+        {
+            Url = new URL(address), HttpMethod = "GET", HttpVersion = https ? "2.0" : "1.1"
+        }, logger, operation);
 
-        service.Dispose();
-        await AssertPeerClosedAsync(peer.GetStream());
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(page, deadline.Token)).StatusCode);
+        Assert.True(timings[DurationMetricType.TCPHandshakeTime] > 0);
+        var firstByte = timings[DurationMetricType.TimeToFirstByte];
+        var tlsTime = timings[DurationMetricType.TLSHandshakeTime];
+        if (https)
+            Assert.InRange(tlsTime, 100, firstByte);
+        else
+            Assert.Equal(0, tlsTime);
+        Assert.Equal(1, timings[DurationMetricType.TotalTime] - firstByte, precision: 3);
+
+        timings.Clear();
+        Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(page, deadline.Token)).StatusCode);
+        Assert.Equal(0, timings[DurationMetricType.TCPHandshakeTime]);
+        Assert.Equal(0, timings[DurationMetricType.TLSHandshakeTime]);
+        var received = requests.ToArray();
+        Assert.Equal(2, received.Length);
+        Assert.All(received, request =>
+        {
+            Assert.Equal("GET", request.Method);
+            Assert.Equal(expectedProtocol, request.Protocol);
+            Assert.False(request.TraceHeader);
+            Assert.Equal(clientCertificate?.Thumbprint, request.Certificate);
+        });
+        Assert.Equal(received[0].Connection, received[1].Connection);
     }
 
     [Fact]
-    public async Task TcpFailure_PropagatesTheSocketError()
+    public async Task ConnectFailure_PropagatesTheSocketError()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var reserved = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         reserved.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        using var service = CreateService();
-        using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"http://127.0.0.1:{((IPEndPoint)reserved.LocalEndPoint!).Port}/");
-
-        var failure = await Assert.ThrowsAsync<SocketException>(() => ConnectAsync(service, request, deadline.Token));
-        Assert.Equal(SocketError.ConnectionRefused, failure.SocketErrorCode);
+        using var client = HttpClientTransportFactory.Create(HttpClientConfiguration.GetDefaultInstance(), new CookieContainer());
+        var uri = $"http://127.0.0.1:{((IPEndPoint)reserved.LocalEndPoint!).Port}/";
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync(uri, deadline.Token));
+        Assert.Equal(SocketError.ConnectionRefused, Assert.IsType<SocketException>(failure.InnerException).SocketErrorCode);
     }
 
-    private static async Task AssertPeerClosedAsync(NetworkStream network)
+    private static X509Certificate2 CreateCertificate()
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        var failure = await Record.ExceptionAsync(async () =>
-        {
-            var buffer = new byte[4096];
-            while (await network.ReadAsync(buffer, deadline.Token) != 0) { }
-        });
-        if (failure != null)
-        {
-            var io = Assert.IsType<IOException>(failure);
-            var socket = Assert.IsType<SocketException>(io.InnerException);
-            Assert.Equal(SocketError.ConnectionReset, socket.SocketErrorCode);
-        }
-    }
-
-    private static Task<Stream> ConnectAsync(HttpClientService service, HttpRequestMessage request, CancellationToken token)
-    {
-        var handler = Assert.IsType<SocketsHttpHandler>(typeof(HttpMessageInvoker)
-            .GetField("_handler", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(GetClient(service)));
-        var context = Assert.IsType<SocketsHttpConnectionContext>(Activator.CreateInstance(
-            typeof(SocketsHttpConnectionContext), BindingFlags.Instance | BindingFlags.NonPublic,
-            binder: null, args: new object[]
-            {
-                new DnsEndPoint(request.RequestUri!.Host, request.RequestUri.Port), request
-            }, culture: null));
-        Assert.NotNull(handler.ConnectCallback);
-        return handler.ConnectCallback(context, token).AsTask();
-    }
-
-    private static HttpClient GetClient(HttpClientService service) =>
-        Assert.IsType<HttpClient>(typeof(HttpClientService)
-            .GetField("httpClient", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(service));
-
-    private static HttpClientService CreateService()
-    {
-        var configuration = Mock.Of<ILPSHttpClientConfiguration<HttpRequest>>(value =>
-            value.PooledConnectionLifetime == TimeSpan.FromMinutes(1) &&
-            value.PooledConnectionIdleTimeout == TimeSpan.FromMinutes(1) &&
-            value.MaxConnectionsPerServer == 1 && value.Timeout == TimeSpan.FromSeconds(10));
-        return new HttpClientService(configuration, Mock.Of<ILogger>(), Mock.Of<IRuntimeOperationIdProvider>(),
-            Mock.Of<ICacheService<string>>(), Mock.Of<ICacheService<IHttpResponseVariableHolder>>(),
-            Mock.Of<ISessionManager>(), Mock.Of<IMessageService>(), null, null,
-            Mock.Of<IResponseProcessingService>(), Mock.Of<IVariableManager>(), Mock.Of<IPlaceholderResolverService>());
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=LPS local TLS test", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var names = new SubjectAlternativeNameBuilder();
+        names.AddIpAddress(IPAddress.Loopback);
+        request.CertificateExtensions.Add(names.Build());
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyCertSign, true));
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
+        var pfx = generated.Export(X509ContentType.Pfx);
+        try { return X509CertificateLoader.LoadPkcs12(pfx, null, X509KeyStorageFlags.UserKeySet); }
+        finally { CryptographicOperations.ZeroMemory(pfx); }
     }
 }

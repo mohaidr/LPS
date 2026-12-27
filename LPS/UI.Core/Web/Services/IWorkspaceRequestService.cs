@@ -5,5 +5,5 @@ namespace LPS.UI.Core.Web.Services;
 
 public interface IWorkspaceRequestService
 {
-    Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token);
+    Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token, Guid? cookieSession = null);
 }

@@ -1,4 +1,7 @@
 {
+    "terminal.integrated.env.windows": {
+        "Path": "${workspaceFolder}\\LPS\\bin\\Debug\\net11.0;${env:Path}"
+    },
     "chat.tools.terminal.autoApprove": {
         "dotnet test": true,
         "dotnet build": true,

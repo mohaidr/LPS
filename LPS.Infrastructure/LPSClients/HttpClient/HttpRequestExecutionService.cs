@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Net.Http;
-using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using AsyncKeyedLock;
@@ -15,7 +14,6 @@ using LPS.Domain.Domain.Common.Extensions;
 using LPS.Infrastructure.Caching;
 using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.LPSClients.CachService;
-using LPS.Infrastructure.LPSClients.Certificates;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.Infrastructure.LPSClients.ResponseService;
 using LPS.Infrastructure.LPSClients.SessionManager;
@@ -29,11 +27,10 @@ internal sealed class HttpRequestExecutionService(
     ILogger logger, IRuntimeOperationIdProvider operation, ICacheService<string> bodies,
     ICacheService<IHttpResponseVariableHolder> captures, ISessionManager sessions, IMessageService messages,
     IResponseProcessingService responses, IVariableManager variables, IPlaceholderResolverService resolver,
-    ConnectionInitializationService? connectionInitialization = null)
+    Func<HttpRequest, HttpClient>? selectTransport = null)
 {
     private static int _clientNumber;
     private static readonly AsyncKeyedLocker<string> CaptureLocks = new();
-    private readonly ConnectionInitializationService _requestTiming = connectionInitialization ?? new();
     public string SessionId { get; } = Interlocked.Increment(ref _clientNumber).ToString(CultureInfo.InvariantCulture);
     public string GuidId { get; } = Guid.NewGuid().ToString();
 
@@ -48,7 +45,6 @@ internal sealed class HttpRequestExecutionService(
         var embeddedResourcesDownloadTime = TimeSpan.Zero;
         double dns = 0, tcp = 0, tls = 0, sending = 0;
         HttpRequestMessage? message = null;
-        X509Certificate2? certificate = null;
         HostKey? host = null;
         try
         {
@@ -62,28 +58,25 @@ internal sealed class HttpRequestExecutionService(
                 message.Content = metrics.TrackUpload(request, message, resolvedHost, linked.Token);
             diagnostics.TrackBody(message);
 
-            // Externally configured transports own their certificate and connection policies.
-            if (connectionInitialization != null && !string.IsNullOrEmpty(request.ClientCertificatePath))
-            {
-                certificate = ClientCertificateLoader.Load(request.ClientCertificatePath, request.ClientCertificatePassword);
-                message.Options.Set(new HttpRequestOptionsKey<X509Certificate2>("ClientCertificate"), certificate);
-            }
+            client = selectTransport?.Invoke(request) ?? client;
             if (metrics != null)
                 await metrics.StartingAsync(request.Id, resolvedHost, token);
-            var optionsTiming = connectionInitialization != null
-                ? await connectionInitialization.InitializeConnectionAsync(client, message, logger, linked.Token)
-                : new ConnectionTiming(0, 0, 0, false, true);
 
             diagnostics.Sending(message);
-            headersWatch.Start();
-            using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, linked.Token);
-            headersWatch.Stop();
+            HttpResponseMessage received;
+            using (var connection = metrics == null ? null : new HttpConnectionTiming())
+            {
+                headersWatch.Start();
+                received = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, linked.Token);
+                headersWatch.Stop();
+                if (connection != null)
+                    (dns, tcp, tls) = connection.Durations;
+
+                Console.WriteLine($"Request {request.Id} completed in {headersWatch.Elapsed.TotalMilliseconds} ms (DNS: {dns} ms, TCP: {tcp} ms, TLS: {tls} ms)");
+            }
+            using var response = received;
             await diagnostics.SentAsync(message, response.Version, token);
 
-            var requestTiming = _requestTiming.ExtractTimingFromRequest(message);
-            dns = optionsTiming.DnsResolutionMs > 0 ? optionsTiming.DnsResolutionMs : requestTiming.DnsResolutionMs;
-            tcp = optionsTiming.TcpHandshakeMs > 0 ? optionsTiming.TcpHandshakeMs : requestTiming.TcpHandshakeMs;
-            tls = optionsTiming.TlsHandshakeMs > 0 ? optionsTiming.TlsHandshakeMs : requestTiming.TlsHandshakeMs;
             if (message.Options.TryGetValue(new HttpRequestOptionsKey<double>("UploadTime"), out var uploaded))
                 sending = uploaded;
 
@@ -97,12 +90,11 @@ internal sealed class HttpRequestExecutionService(
             if (downloadEmbeddedResourcesAsync != null)
                 embeddedResourcesDownloadTime = await downloadEmbeddedResourcesAsync(command, resolvedHost, linked.Token);
 
-            var connectionTime = TimeSpan.FromMilliseconds(dns + tcp + tls);
-            command.TotalTime = headersWatch.Elapsed + embeddedResourcesDownloadTime + receiving + connectionTime;
+            command.TotalTime = headersWatch.Elapsed + embeddedResourcesDownloadTime + receiving;
             var result = new HttpResponse(command, logger, operation);
             result.SetHttpRequest(request);
             var timing = new HttpRequestTiming(headersWatch.Elapsed, receiving, dns, tcp, tls, sending,
-                Math.Max(0, headersWatch.Elapsed.TotalMilliseconds - sending));
+                Math.Max(0, headersWatch.Elapsed.TotalMilliseconds - dns - tcp - tls - sending));
             if (metrics != null)
                 await metrics.CompletedAsync(request, resolvedHost, command, response, timing, linked.Token);
             await diagnostics.LogResponseAsync(message, response, command, timing, token);
@@ -128,7 +120,6 @@ internal sealed class HttpRequestExecutionService(
         {
             diagnostics.DisposeDetachedBody(message);
             message?.Dispose();
-            certificate?.Dispose();
         }
     }
 

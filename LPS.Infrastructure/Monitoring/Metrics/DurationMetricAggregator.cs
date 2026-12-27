@@ -483,7 +483,8 @@ namespace LPS.Infrastructure.Monitoring.Metrics
 
         public class LatencyMetric
         {
-            private readonly LongHistogram _histogram = new(1, 1000000, 3);  // Each instance has its own
+            // Published copies only hold summary values. Allocate buckets when recording a sample.
+            private LongHistogram _histogram;
             private long _count;
             [JsonIgnore]
             public long SampleCount => _count;
@@ -522,13 +523,14 @@ namespace LPS.Infrastructure.Monitoring.Metrics
                 Sum += valueMs;
                 Average = Sum / _count;
 
-                _histogram.RecordValue(Math.Clamp((long)Math.Ceiling(valueMs), 0, 1000000));
-                if (_histogram.TotalCount > 0)
+                var histogram = _histogram ??= new LongHistogram(1, 1000000, 3);
+                histogram.RecordValue(Math.Clamp((long)Math.Ceiling(valueMs), 0, 1000000));
+                if (histogram.TotalCount > 0)
                 {
-                    P50 = _histogram.GetValueAtPercentile(50);
-                    P90 = _histogram.GetValueAtPercentile(90);
-                    P95 = _histogram.GetValueAtPercentile(95);
-                    P99 = _histogram.GetValueAtPercentile(99);
+                    P50 = histogram.GetValueAtPercentile(50);
+                    P90 = histogram.GetValueAtPercentile(90);
+                    P95 = histogram.GetValueAtPercentile(95);
+                    P99 = histogram.GetValueAtPercentile(99);
                 }
             }
         }

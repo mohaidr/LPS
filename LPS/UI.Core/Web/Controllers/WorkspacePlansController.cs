@@ -31,13 +31,13 @@ public sealed class WorkspacePlansController(IWorkspacePlanService plans, IHarIm
     [ProducesResponseType(typeof(WorkspacePlan), 201)]
     public async Task<ActionResult<WorkspacePlan>> Create(SaveWorkspacePlanRequest request, CancellationToken token)
     {
-        var saved = await plans.SaveAsync(null, request.Plan, token);
+        var saved = await plans.SaveAsync(null, request.Plan, token, request.DisabledHeaders);
         return CreatedAtAction(nameof(Get), new { id = saved.Id }, saved);
     }
 
     [HttpPut("{id:guid}")]
     public async Task<ActionResult<WorkspacePlan>> Update(Guid id, SaveWorkspacePlanRequest request, CancellationToken token)
-        => Ok(await plans.SaveAsync(id, request.Plan, token));
+        => Ok(await plans.SaveAsync(id, request.Plan, token, request.DisabledHeaders));
 
     [HttpDelete("{id:guid}")]
     [ProducesResponseType(204)]

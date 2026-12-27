@@ -4,6 +4,7 @@ using LPS.UI.Core.Web;
 using LPS.UI.Core.Web.Models;
 using LPS.UI.Core.Web.Services;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 using System.Text.Json;
 using Apis.Middleware;
 using Microsoft.AspNetCore.Http;
@@ -13,6 +14,10 @@ using Microsoft.Extensions.DependencyInjection;
 using LPS.UI.Core.Web.Controllers;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.Hosting;
 using Moq;
 using Moq.Protected;
@@ -265,12 +270,90 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     private static WorkspaceRequestService CreateRequestService(HttpClient client,
-        Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>? diagnostics = null)
+        Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>? diagnostics = null,
+        IWorkspacePreviewCookies? previewCookies = null)
     {
         var settings = new Mock<IWorkspaceSettingsService>();
         settings.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings(), false));
-        return new WorkspaceRequestService(client, settings.Object, diagnostics ?? NullLogger<WorkspaceRequestService>.Instance);
+        return new WorkspaceRequestService(client, settings.Object, diagnostics ?? NullLogger<WorkspaceRequestService>.Instance, previewCookies);
+    }
+
+    [Fact]
+    public async Task PreviewCookies_StoreAndReplaceServerCookiesInOnePreviewSession()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.Run(async context =>
+        {
+            if (context.Request.Path == "/scope/set")
+            {
+                context.Response.Cookies.Append("state", "one", new CookieOptions { Path = "/scope" });
+                context.Response.StatusCode = 308;
+                context.Response.Headers.Location = "/scope/echo";
+            }
+            if (context.Request.Path == "/scope/replace")
+                context.Response.Cookies.Append("state", "two", new CookieOptions { Path = "/scope" });
+            context.Response.ContentType = "text/plain";
+            await context.Response.WriteAsync(context.Request.Cookies["state"] ?? "none", context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        using var client = new HttpClient(WorkspaceRequestService.CreatePreviewHandler()) { Timeout = TimeSpan.FromSeconds(5) };
+        using var jars = new WorkspacePreviewCookies();
+        var session = Guid.NewGuid();
+        HttpRequestDto Page(string path) => new() { URL = url + path, HttpMethod = "GET", HttpVersion = "1.1" };
+        Task<WorkspaceRequestResult> Send(string path, Guid? scope) =>
+            CreateRequestService(client, previewCookies: jars).SendAsync(Page(path), deadline.Token, scope);
+
+        var set = await Send("/scope/set", session);
+        Assert.Equal(308, set.StatusCode);
+        Assert.Equal("none", set.Body);
+        var results = await CreateRequestService(client, previewCookies: jars).SendAsync(new HttpIterationDto
+        {
+            Name = "Cookie sequence",
+            Mode = "R",
+            RequestCount = "1",
+            HttpRequests = [Page("/scope/replace"), Page("/scope/echo")]
+        }, deadline.Token, session);
+        Assert.Equal(new[] { "one", "two" }, results.Select(result => result.Body));
+        Assert.Equal("two", (await Send("/scope/echo", session)).Body);
+        Assert.Equal("none", (await Send("/outside", session)).Body);
+        Assert.Equal("none", (await Send("/scope/echo", Guid.NewGuid())).Body);
+        Assert.Equal("none", (await Send("/scope/echo", null)).Body);
+    }
+
+    [Fact]
+    public async Task PlanDisabledHeaders_ReopenInWorkspaceButAreOmittedFromExecutionAndExport()
+    {
+        using var service = new WorkspacePlanService(Options, Metadata);
+        var controller = new WorkspacePlansController(service, new HarImportService());
+        var plan = CreatePlan();
+        plan.Rounds[0].Iterations[0].HttpRequest.HttpHeaders["Accept"] = "text/plain";
+        var scope = new WorkspaceDisabledHeaders(0, 0, null,
+            new Dictionary<string, string> { ["X-Disabled"] = "not-for-export" });
+
+        var created = await controller.Create(new() { Plan = plan, DisabledHeaders = [scope] }, CancellationToken.None);
+        var id = Assert.IsType<WorkspacePlan>(Assert.IsType<CreatedAtActionResult>(created.Result).Value).Id;
+        var reopened = await service.GetAsync(id, CancellationToken.None);
+        Assert.Equal("not-for-export", Assert.Single(reopened.DisabledHeaders!).Headers["X-Disabled"]);
+        Assert.Equal("text/plain", Assert.Single(reopened.Plan.Rounds[0].Iterations[0].HttpRequest.HttpHeaders).Value);
+        foreach (var format in new[] { "json", "yaml" })
+        {
+            var exported = Assert.IsType<FileContentResult>(await controller.Export(id, CancellationToken.None, format));
+            var text = Encoding.UTF8.GetString(exported.FileContents);
+            Assert.Contains("text/plain", text);
+            Assert.DoesNotContain("X-Disabled", text);
+            Assert.DoesNotContain("not-for-export", text);
+        }
+
+        await controller.Update(id, new() { Plan = plan, DisabledHeaders = [scope] }, CancellationToken.None);
+        Assert.Single((await service.GetAsync(id, CancellationToken.None)).DisabledHeaders!);
+        await Assert.ThrowsAsync<ArgumentException>(() => service.SaveAsync(id, plan, CancellationToken.None,
+            [scope with { Headers = new Dictionary<string, string> { ["accept"] = "duplicate" } }]));
     }
 
     private static DomainHttpRequest MapEngineRequest(HttpRequestDto request, IPlaceholderResolverService resolver, RequestSequenceUrl? sequenceUrl = null)
@@ -300,7 +383,7 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData("${BaseUrl}", "/cart/${item}?token=${token}", "https://api.example.test/api/cart/${item}?token=${token}")]
+    [InlineData("${BaseUrl}", "/cart/${item}/?token=${token}&flag", "https://api.example.test/api/cart/${item}/?token=${token}&flag")]
     [InlineData("https://old.example.test", "${scheme}://${host}/cart/${item}?token=${token}", "https://api.example.test/cart/${item}?token=${token}")]
     public async Task OrderedPages_MappingResolvesKnownHostsButKeepsPathAndQueryBindingsLive(string baseUrl, string path, string expectedMappedUrl)
     {
@@ -335,6 +418,29 @@ public class WorkspaceServiceTests : IDisposable
         capturedUrl = "https://captured.example.test/cart";
         using var message = await BuildEngineMessage(entity, resolver.Object);
         Assert.Equal(capturedUrl, message.RequestUri!.AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData("https://example.test/home-lifestyle/")]
+    [InlineData("https://example.test/items//details/?flag&empty=")]
+    public async Task Request_PreservesConfiguredPathAndQuery(string url)
+    {
+        var request = new HttpRequestDto { URL = url, HttpMethod = "GET", HttpVersion = "1.1" };
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .ReturnsAsync((HttpRequestMessage message, CancellationToken token) =>
+            {
+                Assert.Equal(url, message.RequestUri!.AbsoluteUri);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+        using var client = new HttpClient(handler.Object);
+        Assert.Equal(200, (await CreateRequestService(client).SendAsync(request, CancellationToken.None)).StatusCode);
+
+        var resolver = new Mock<IPlaceholderResolverService>();
+        resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string value, string session, CancellationToken token) => value);
+        using var engineMessage = await BuildEngineMessage(request, resolver.Object);
+        Assert.Equal(url, engineMessage.RequestUri!.AbsoluteUri);
     }
 
     [Fact]
@@ -532,7 +638,7 @@ public class WorkspaceServiceTests : IDisposable
     {
         using var certificate = CreateCertificate(client: true);
         using var serverCertificate = CreateCertificate(client: false);
-        using var handler = WorkspaceRequestService.CreateCertificateHandler(certificate);
+        using var handler = WorkspaceRequestService.CreatePreviewHandler(certificate: certificate);
         Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
         // Only this loopback test trusts its generated, self-signed server certificate.
         handler.SslOptions.RemoteCertificateValidationCallback = (_, remote, _, _) => remote?.GetCertHashString() == serverCertificate.Thumbprint;

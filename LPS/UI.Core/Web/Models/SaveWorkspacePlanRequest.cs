@@ -8,4 +8,5 @@ public sealed record SaveWorkspacePlanRequest
 {
     [Required]
     public required PlanDto Plan { get; init; }
+    public IReadOnlyList<WorkspaceDisabledHeaders>? DisabledHeaders { get; init; }
 }

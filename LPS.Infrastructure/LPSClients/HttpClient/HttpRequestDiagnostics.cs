@@ -59,7 +59,7 @@ internal sealed class HttpRequestDiagnostics(
     public Task LogResponseAsync(HttpRequestMessage message, HttpResponseMessage response,
         HttpResponse.SetupCommand command, HttpRequestTiming timing, CancellationToken token)
         => logger.LogAsync(operation.OperationId,
-            $"{Context} - Response received: {message.Method} {message.RequestUri} Http/{message.Version}\n\tTotal Time: {command.TotalTime.TotalMilliseconds} MS\n\tTTFB: {timing.Headers.TotalMilliseconds} MS\n\tWaiting: {timing.Waiting} MS\n\tDNS Resolution: {timing.Dns} MS\n\tTCP Handshake: {timing.Tcp} MS\n\tTLS Handshake: {timing.Tls} MS\n\tSending: {timing.Sending} MS\n\tStatus Code: {(int)response.StatusCode} Reason: {response.ReasonPhrase}\n\tSaved Response File: {command.LocationToResponse}\n\tResponse Headers: {response.Headers}{response.Content.Headers}",
+            $"{Context} - Response received: {message.Method} {message.RequestUri} Http/{response.Version}\n\tTotal Time: {command.TotalTime.TotalMilliseconds} MS\n\tTTFB: {timing.Headers.TotalMilliseconds} MS\n\tWaiting: {timing.Waiting} MS\n\tDNS Resolution: {timing.Dns} MS\n\tTCP Handshake: {timing.Tcp} MS\n\tTLS Handshake: {timing.Tls} MS\n\tSending: {timing.Sending} MS\n\tStatus Code: {(int)response.StatusCode} Reason: {response.ReasonPhrase}\n\tSaved Response File: {command.LocationToResponse}\n\tResponse Headers: {response.Headers}{response.Content.Headers}",
             LPSLoggingLevel.Verbose, token);
 
     public async Task FailedAsync(HttpRequestMessage? message, Exception error, CancellationToken token)

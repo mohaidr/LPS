@@ -43,6 +43,7 @@ internal static class WebUiHost
         builder.Services.AddSingleton<IHarImportService, HarImportService>();
         builder.Services.AddSingleton<IWorkspaceCertificateService, WorkspaceCertificateService>();
         builder.Services.AddSingleton<IWorkspacePayloadFileService, WorkspacePayloadFileService>();
+        builder.Services.AddSingleton<IWorkspacePreviewCookies, WorkspacePreviewCookies>();
         builder.Services.AddTransient<IWorkspaceSequenceRequestService>(provider => provider.GetRequiredService<WorkspaceRequestService>());
         builder.Services.AddTransient<IWorkspaceRequestService>(provider => provider.GetRequiredService<WorkspaceRequestService>());
         builder.Services.AddHttpClient<IWorkspaceAssistantService, WorkspaceAssistantService>(client => client.Timeout = Timeout.InfiniteTimeSpan)
@@ -56,12 +57,7 @@ internal static class WebUiHost
         // conservative defaults (the import endpoint itself carries a matching [RequestSizeLimit]).
         builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = 200_000_000);
         builder.Services.AddHttpClient<WorkspaceRequestService>(client => client.Timeout = TimeSpan.FromSeconds(30))
-            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseCookies = false,
-                AutomaticDecompression = DecompressionMethods.All
-            });
+            .ConfigurePrimaryHttpMessageHandler(() => WorkspaceRequestService.CreatePreviewHandler());
         builder.Services.AddSingleton<IWorkspaceSettingsService>(new WorkspaceSettingsService(LPS.Infrastructure.Common.AppConstants.AppSettingsFileLocation));
         builder.Services.AddSingleton<WorkspaceRunService>();
         builder.Services.AddSingleton<IWorkspaceRunService>(provider => provider.GetRequiredService<WorkspaceRunService>());

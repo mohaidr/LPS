@@ -43,11 +43,12 @@ namespace LPS.UI.Core.Web.Services;
 public sealed class WorkspaceRequestService(
     HttpClient client,
     IWorkspaceSettingsService settings,
-    ILogger<WorkspaceRequestService> diagnostics) : IWorkspaceRequestService, IWorkspaceSequenceRequestService
+    ILogger<WorkspaceRequestService> diagnostics,
+    IWorkspacePreviewCookies? previewCookies = null) : IWorkspaceRequestService, IWorkspaceSequenceRequestService
 {
     private const int MaximumBodyBytes = 1024 * 1024;
 
-    public async Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token)
+    public async Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token, Guid? cookieSession = null)
     {
         ArgumentNullException.ThrowIfNull(request);
         // Retry validation rules target the DTO itself (the empty property path).
@@ -55,17 +56,17 @@ public sealed class WorkspaceRequestService(
             options => options.IncludeProperties(nameof(HttpRequestDto.ThinkTime), string.Empty));
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
-        return (await SendRequestsAsync([request], null, [], token))[0];
+        return (await SendRequestsAsync([request], null, [], token, cookieSession: cookieSession))[0];
     }
 
-    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(HttpIterationDto iteration, CancellationToken token)
-        => SendAsync(iteration, [], token);
+    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(HttpIterationDto iteration, CancellationToken token, Guid? cookieSession = null)
+        => SendAsync(new WorkspaceRequestPreview(iteration), token, cookieSession);
 
     public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(
         HttpIterationDto iteration, IReadOnlyList<VariableDto> variables, CancellationToken token)
         => SendAsync(new WorkspaceRequestPreview(iteration, variables), token);
 
-    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(WorkspaceRequestPreview preview, CancellationToken token)
+    public Task<IReadOnlyList<WorkspaceRequestResult>> SendAsync(WorkspaceRequestPreview preview, CancellationToken token, Guid? cookieSession = null)
     {
         ArgumentNullException.ThrowIfNull(preview);
         var iteration = preview.Iteration;
@@ -89,14 +90,19 @@ public sealed class WorkspaceRequestService(
         var validation = new LPSValidators.IterationValidator(iteration).Validate();
         if (!validation.IsValid)
             throw new ValidationException(validation.Errors);
-        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, definitions, token, iteration);
+        return SendRequestsAsync(iteration.HttpRequests, iteration.BaseUrl, definitions, token, iteration, cookieSession);
     }
 
     private async Task<IReadOnlyList<WorkspaceRequestResult>> SendRequestsAsync(
         IReadOnlyList<HttpRequestDto> requests, string? baseUrl,
         IEnumerable<(VariableDto Variable, string Path)> definitions, CancellationToken token,
-        HttpIterationDto? iteration = null)
+        HttpIterationDto? iteration = null, Guid? cookieSession = null)
     {
+        var jar = cookieSession is Guid session
+            ? (previewCookies ?? throw new InvalidOperationException("Workspace preview cookies are not configured.")).GetOrCreate(session)
+            : null;
+        // HttpClientFactory handlers are shared. Use the tab's jar only on a preview-owned handler.
+        using var cookieClient = jar == null ? null : new HttpClient(CreatePreviewHandler(jar)) { Timeout = client.Timeout };
         var logger = new PreviewLogger(diagnostics);
         var operation = new RuntimeOperationIdProvider();
         var sessions = new SessionManager(operation, logger);
@@ -146,7 +152,7 @@ public sealed class WorkspaceRequestService(
             new ResponsePersistenceFactory(operation, logger, bodies, sanitization), null, sanitization, null);
         IHttpPreviewClientService engine = new HttpPreviewClientService(config, logger, operation, bodies,
             new MemoryCacheService<IHttpResponseVariableHolder>(memory), sessions, messages,
-            responses, variables, resolver, client);
+            responses, variables, resolver, cookieClient ?? client);
         var mapper = new MapperConfiguration(configuration =>
             configuration.AddProfile(new DtoToCommandProfile(resolver, engine.SessionId)),
             Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance).CreateMapper();
@@ -197,7 +203,7 @@ public sealed class WorkspaceRequestService(
                     {
                         using var certificate = LoadCertificate(request);
                         using var certificateClient = certificate == null ? null
-                            : new HttpClient(CreateCertificateHandler(certificate)) { Timeout = client.Timeout };
+                            : new HttpClient(CreatePreviewHandler(jar, certificate)) { Timeout = client.Timeout };
                         var started = Stopwatch.GetTimestamp();
                         try
                         {
@@ -357,13 +363,18 @@ public sealed class WorkspaceRequestService(
         return certificate;
     }
 
-    internal static SocketsHttpHandler CreateCertificateHandler(X509Certificate2 certificate) => new()
+    internal static SocketsHttpHandler CreatePreviewHandler(CookieContainer? jar = null, X509Certificate2? certificate = null)
     {
-        AllowAutoRedirect = false,
-        UseCookies = false,
-        AutomaticDecompression = DecompressionMethods.All,
-        SslOptions = new() { ClientCertificates = new X509CertificateCollection { certificate } }
-    };
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = jar != null,
+            AutomaticDecompression = DecompressionMethods.All
+        };
+        if (jar != null) handler.CookieContainer = jar;
+        if (certificate != null) handler.SslOptions.ClientCertificates = new X509CertificateCollection { certificate };
+        return handler;
+    }
 
     private sealed class PreviewPlaceholderProcessor(
         PlaceholderProcessor inner, CancellationToken operationToken) : IPlaceholderProcessor

@@ -385,7 +385,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public async Task HttpClientTcpTelemetry_DoesNotTurnSixSuccessfulPageResponsesIntoSyntheticFailures()
+    public async Task HttpClient_WithoutConnectionMeasurements_PreservesSuccessfulPageResponses()
     {
         using var fixture = new Fixture(includeThirdPage: true);
         using var handler = new SuccessfulResponseHandler();
@@ -417,8 +417,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
         var parentDuration = fixture.Parent.OfType<DurationMetricAggregator>().Single().GetCumulativeData()!;
         Assert.Equal(parentDuration.TotalTime!.Sum / 6, parentDuration.TotalTime.Average);
         Assert.Equal(6, parentDuration.ReceivingTime!.Sum);
-        Assert.Equal(18, parentDuration.TCPHandshakeTime!.Sum);
-        Assert.Equal(3, parentDuration.TCPHandshakeTime.Average);
+        Assert.Equal(0, parentDuration.TCPHandshakeTime!.Sum);
         Assert.All(pages, page =>
         {
             Assert.Equal(2, page.Throughput!.RequestsCount);
@@ -426,8 +425,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
             Assert.Equal(0, page.Throughput.FailedRequestsCount);
             Assert.Equal(page.Duration!.TotalTime!.Sum / 2, page.Duration.TotalTime.Average);
             Assert.Equal(2, page.Duration.ReceivingTime!.Sum);
-            Assert.Equal(6, page.Duration.TCPHandshakeTime!.Sum);
-            Assert.Equal(3, page.Duration.TCPHandshakeTime.Average);
+            Assert.Equal(0, page.Duration.TCPHandshakeTime!.Sum);
             Assert.Equal(2, Assert.Single(page.ResponseCodes!.ResponseSummaries).Count);
         });
         var host = fixture.HostFactory.GetOrCreate(new Uri("https://example.com"))
@@ -1162,15 +1160,10 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
                     StatusMessage = response.ReasonPhrase, IsSuccessStatusCode = response.IsSuccessStatusCode,
                     LocationToResponse = string.Empty
                 }, 0d, TimeSpan.FromMilliseconds(1)));
-        var client = new HttpClientService(config, fixture.Logger, fixture.Operation,
+        return new HttpClientService(config, fixture.Logger, fixture.Operation,
             Mock.Of<ICacheService<string>>(), Mock.Of<ICacheService<IHttpResponseVariableHolder>>(),
             Mock.Of<ISessionManager>(), messages.Object, fixture.Service, fixture.HostService,
-            processing.Object, Mock.Of<IVariableManager>(), Mock.Of<IPlaceholderResolverService>());
-        // Replace only the transport; execute the real HTTP client success/catch telemetry paths without network traffic.
-        var transportField = typeof(HttpClientService).GetField("httpClient", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        ((HttpClient)transportField.GetValue(client)!).Dispose();
-        transportField.SetValue(client, transport);
-        return client;
+            processing.Object, Mock.Of<IVariableManager>(), Mock.Of<IPlaceholderResolverService>(), transport);
     }
 
     private sealed class SuccessfulResponseHandler(string headerName = "Server-Timing",
@@ -1180,8 +1173,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (request.Method != HttpMethod.Options) RequestsCount++;
-            request.Options.Set(new HttpRequestOptionsKey<double>("TcpHandshakeTime"), 3);
+            RequestsCount++;
             var response = new HttpResponseMessage(statusCode) { Content = new StringContent("ok") };
             if (headerValues is { Length: > 0 })
                 Assert.True(response.Headers.TryAddWithoutValidation(headerName, headerValues));
@@ -1192,9 +1184,7 @@ public sealed class PageMetricsTests(ITestOutputHelper output)
     private sealed class FailingResponseHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
-            => request.Method == HttpMethod.Options
-                ? Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))
-                : Task.FromException<HttpResponseMessage>(new HttpRequestException("Connection failed before response headers"));
+            => Task.FromException<HttpResponseMessage>(new HttpRequestException("Connection failed before response headers"));
     }
 
     private sealed class SnapshotAggregator(Fixture fixture, IMetricShapshot? snapshot)

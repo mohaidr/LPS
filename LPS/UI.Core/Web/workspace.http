@@ -36,8 +36,8 @@ X-LPS-Workspace: 1
 
 ### Test one literal draft request (30-second timeout, 1 MiB response preview, no redirects or load run)
 # Uses the same raw request builder and saved header policy as load runs.
-# No placeholder evaluation, hooks, retries, cookie persistence, or client certificate files.
-# Preview uses normal TLS certificate validation; it does not inherit the load client's custom TLS transport.
+# Preview validates TLS normally. To share server-issued cookies across previews, use the same
+# non-empty GUID in X-LPS-Preview-Cookies on send, sequence, or preview. Omit it for cookie-free previews.
 POST {{baseUrl}}/api/workspace/requests/send
 X-LPS-Workspace: 1
 Content-Type: application/json

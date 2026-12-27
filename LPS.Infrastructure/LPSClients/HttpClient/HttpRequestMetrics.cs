@@ -38,7 +38,7 @@ internal sealed class HttpRequestMetrics(
     {
         await PublishAsync(request.Id, host, response, timing, token);
         await UpdateDurationAsync(request.Id, host, DurationMetricType.TimeToFirstByte,
-            timing.Headers.TotalMilliseconds + timing.Dns + timing.Tcp + timing.Tls, token);
+            timing.Headers.TotalMilliseconds, token);
         if (ServerTimingParser.TryParse(message.Headers, serverTimeHeader, serverTimeFormat, out var server))
         {
             if (server.Total > 0)

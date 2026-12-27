@@ -128,8 +128,8 @@ namespace LPS.AutoMapper
                 .ForMember(dest => dest.Url, opt => opt.MapFrom((src, dest, member, context) =>
                     context.TryGetItems(out var items) && items.TryGetValue(nameof(HttpRequest.SetupCommand.SequenceUrl), out var value) &&
                     value is LPS.Domain.LPSRequest.LPSHttpRequest.RequestSequenceUrl sequenceUrl
-                        ? ResolveURLShemaAndHostName(new URL(sequenceUrl.Url))
-                        : ResolveURLShemaAndHostName(new URL(src.URL))))
+                        ? ResolveUrlSchemeAndHostName(new URL(sequenceUrl.Url))
+                        : ResolveUrlSchemeAndHostName(new URL(src.URL))))
                 .ForMember(dest => dest.SequenceUrl, opt => opt.Ignore())
                 .ForMember(dest => dest.HttpMethod, opt => opt.MapFrom(src => src.HttpMethod))
                 .ForMember(dest => dest.HttpVersion, opt => opt.MapFrom(src => src.HttpVersion))
@@ -232,10 +232,16 @@ namespace LPS.AutoMapper
         private Payload MapPayload(PayloadDto payloadDto)
             => PayloadLoader.LoadAsync(payloadDto, CancellationToken.None,
                 (value, token) => _placeholderResolver.ResolvePlaceholdersAsync<string>(value, _sessionId, token)).GetAwaiter().GetResult();
-        private URL ResolveURLShemaAndHostName(URL url)
+        private URL ResolveUrlSchemeAndHostName(URL url)
         {
-            string resolvedUrl = string.Concat(ResolvePlaceholderAsync<string>(url.Schema).Result, $"{(!string.IsNullOrEmpty(url.Schema) ? "://" : string.Empty)}", ResolvePlaceholderAsync<string>(url.HostName).Result, $"{(!string.IsNullOrEmpty(url.GetCombinedPathParameters()) ? "/" : string.Empty)}", url.GetCombinedPathParameters(), $"{(!string.IsNullOrEmpty(url.GetCombinedQueryParameters()) ? "?" : string.Empty)}", url.GetCombinedQueryParameters());
-            return new URL(resolvedUrl);
+            var prefix = url.BaseUrl;
+            if (string.IsNullOrEmpty(url.HostName) || !url.Url.StartsWith(prefix, StringComparison.Ordinal))
+                throw new ArgumentException("The URL must contain a valid host or a URL placeholder.");
+
+            var scheme = ResolvePlaceholderAsync<string>(url.Schema).Result;
+            var host = ResolvePlaceholderAsync<string>(url.HostName).Result;
+            var separator = string.IsNullOrEmpty(url.Schema) ? string.Empty : "://";
+            return new URL(string.Concat(scheme, separator, host, url.Url[prefix.Length..]));
         }
         private async Task<T> ResolvePlaceholderAsync<T>(string value)
         {
