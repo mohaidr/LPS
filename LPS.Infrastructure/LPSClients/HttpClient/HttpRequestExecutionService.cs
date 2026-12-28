@@ -72,7 +72,6 @@ internal sealed class HttpRequestExecutionService(
                 if (connection != null)
                     (dns, tcp, tls) = connection.Durations;
 
-                Console.WriteLine($"Request {request.Id} completed in {headersWatch.Elapsed.TotalMilliseconds} ms (DNS: {dns} ms, TCP: {tcp} ms, TLS: {tls} ms)");
             }
             using var response = received;
             await diagnostics.SentAsync(message, response.Version, token);
