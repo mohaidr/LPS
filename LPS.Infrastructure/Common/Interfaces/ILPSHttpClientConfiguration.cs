@@ -47,6 +47,7 @@ namespace LPS.Infrastructure.Common.Interfaces
         /// Keep false unless you explicitly test virtual host/authority scenarios.
         /// </summary>
         public bool AllowHostOverride { get; }
+        public bool AllowInvalidServerCertificates { get; }
 
         /// <summary>
         /// The response header name to read server processing time from.

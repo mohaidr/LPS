@@ -18,6 +18,7 @@ namespace LPS.UI.Common.Options
         public int? MaxConnectionsPerServer { get; set; }
         public HeaderValidationMode? HeaderValidationMode { get; set; }
         public bool? AllowHostOverride { get; set; }
+        public bool? AllowInvalidServerCertificates { get; set; }
         public bool? LogRequestBody { get; set; }
         
         /// <summary>

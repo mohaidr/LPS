@@ -32,6 +32,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="LPS.UnitTest" />
+    <InternalsVisibleTo Include="LPS" />
   </ItemGroup>
 
 </Project>

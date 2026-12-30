@@ -125,7 +125,8 @@ internal sealed class HttpRequestDiagnostics(
             log.AppendLine("Request Body: (not logged; enable HttpClient.LogRequestBody for diagnostics)");
         else if (_body != null)
         {
-            var bytes = _body.ToArray();
+            var captured = _body.ToArray();
+            var bytes = captured.AsSpan(0, Math.Min(captured.Length, MaximumLoggedBodyBytes));
             var charset = resolved.Charset?.Trim('"');
             var text = (charset == null || charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase) ||
                 charset.Equals("utf8", StringComparison.OrdinalIgnoreCase)) &&
@@ -133,7 +134,7 @@ internal sealed class HttpRequestDiagnostics(
                 resolved.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase) ||
                 resolved.MediaType.Contains("xml", StringComparison.OrdinalIgnoreCase) ||
                 resolved.MediaType is "application/javascript" or "application/x-www-form-urlencoded");
-            log.AppendLine($"Request Body ({(text ? "UTF-8 text" : "Base64")}): {_body.TotalBodyBytes} serialized bytes; {bytes.Length} bytes captured{(_body.Truncated ? " (truncated)" : "")}");
+            log.AppendLine($"Request Body ({(text ? "UTF-8 text" : "Base64")}): {_body.TotalBodyBytes} serialized bytes; {bytes.Length} bytes captured{(_body.TotalBodyBytes > bytes.Length ? " (truncated)" : "")}");
             log.AppendLine(text ? Encoding.UTF8.GetString(bytes) : Convert.ToBase64String(bytes));
         }
         else

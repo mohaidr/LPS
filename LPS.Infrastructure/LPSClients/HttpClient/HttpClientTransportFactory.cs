@@ -14,24 +14,32 @@ internal static class HttpClientTransportFactory
         CookieContainer cookies, X509Certificate2? certificate = null)
         => new(CreateHandler(config, cookies, certificate)) { Timeout = config.Timeout };
 
+    // Each preview owns its handler while its optional cookie container can outlive it.
+    internal static HttpClient CreatePreview(ILPSHttpClientConfiguration<HttpRequest> config,
+        CookieContainer? cookies, X509Certificate2? certificate = null)
+        => new(CreateHandler(config, cookies, certificate, preview: true)) { Timeout = config.Timeout };
+
     internal static SocketsHttpHandler CreateHandler(ILPSHttpClientConfiguration<HttpRequest> config,
-        CookieContainer cookies, X509Certificate2? certificate = null)
-    {
-        var handler = new SocketsHttpHandler
+        CookieContainer? cookies, X509Certificate2? certificate = null, bool preview = false)
+        => new()
         {
             PooledConnectionLifetime = config.PooledConnectionLifetime,
             PooledConnectionIdleTimeout = config.PooledConnectionIdleTimeout,
             MaxConnectionsPerServer = config.MaxConnectionsPerServer,
-            UseCookies = true,
-            CookieContainer = cookies,
-            AllowAutoRedirect = true,
+            UseCookies = cookies != null,
+            CookieContainer = cookies ?? new CookieContainer(),
+            AllowAutoRedirect = !preview,
             MaxAutomaticRedirections = 5,
-            EnableMultipleHttp2Connections = true,
+            EnableMultipleHttp2Connections = !preview,
+            AutomaticDecompression = preview ? DecompressionMethods.All : DecompressionMethods.None,
+            SslOptions =
+            {
+                RemoteCertificateValidationCallback = config.AllowInvalidServerCertificates
+                    ? static (_, _, _, _) => true
+                    : null,
+                ClientCertificates = certificate != null ? new X509CertificateCollection { certificate } : null
+            },
             // Local timing diagnostics must not add trace headers to the recorded request.
             ActivityHeadersPropagator = DistributedContextPropagator.CreateNoOutputPropagator()
         };
-        if (certificate != null)
-            handler.SslOptions.ClientCertificates = new X509CertificateCollection { certificate };
-        return handler;
-    }
 }

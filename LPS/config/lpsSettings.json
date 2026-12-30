@@ -26,7 +26,8 @@
       "PooledConnectionIdleTimeoutInSeconds": 350,
       "MaxConnectionsPerServer": 3000,
       "HeaderValidationMode": "RawPassthrough",
-      "AllowHostOverride": false  
+      "AllowHostOverride": false,
+      "AllowInvalidServerCertificates": false
     },
     "Dashboard": {
       "BuiltInDashboard": true,

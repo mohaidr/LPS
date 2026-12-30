@@ -40,7 +40,8 @@ namespace LPS.Infrastructure.LPSClients
             bool allowHostOverride = false,
             string? serverTimeHeader = null,
             ServerTimeFormat serverTimeFormat = ServerTimeFormat.Auto,
-            bool logRequestBody = false)
+            bool logRequestBody = false,
+            bool allowInvalidServerCertificates = false)
         {
             PooledConnectionLifetime = pooledConnectionLifetime;
             PooledConnectionIdleTimeout = pooledConnectionIdleTimeout;
@@ -48,6 +49,7 @@ namespace LPS.Infrastructure.LPSClients
             Timeout = timeout;
             HeaderMode = headerMode;
             AllowHostOverride = allowHostOverride;
+            AllowInvalidServerCertificates = allowInvalidServerCertificates;
             ServerTimeHeader = serverTimeHeader;
             ServerTimeFormat = serverTimeFormat;
             LogRequestBody = logRequestBody;
@@ -73,6 +75,7 @@ namespace LPS.Infrastructure.LPSClients
         /// Keep false unless you explicitly test virtual host/authority scenarios.
         /// </summary>
         public bool AllowHostOverride { get; }
+        public bool AllowInvalidServerCertificates { get; }
 
         /// <summary>
         /// The response header name to read server processing time from.

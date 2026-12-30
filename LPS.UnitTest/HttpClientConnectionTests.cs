@@ -10,12 +10,14 @@ using LPS.Infrastructure.Caching;
 using LPS.Infrastructure.Common.Interfaces;
 using LPS.Infrastructure.LPSClients;
 using LPS.Infrastructure.LPSClients.CachService;
+using LPS.Infrastructure.LPSClients.HeaderServices;
 using LPS.Infrastructure.LPSClients.MessageServices;
 using LPS.Infrastructure.LPSClients.ResponseService;
 using LPS.Infrastructure.LPSClients.SessionManager;
 using LPS.Infrastructure.Monitoring.Hosts;
 using LPS.Infrastructure.Monitoring.Metrics;
 using LPS.Infrastructure.VariableServices.GlobalVariableManager;
+using LPS.UI.Common.Extensions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -23,7 +25,9 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Moq;
 using HttpRequest = LPS.Domain.HttpRequest;
@@ -138,6 +142,70 @@ public class HttpClientConnectionTests
             Assert.Equal(clientCertificate?.Thumbprint, request.Certificate);
         });
         Assert.Equal(received[0].Connection, received[1].Connection);
+    }
+
+    [Theory]
+    [InlineData("missing-section", false)]
+    [InlineData("missing-option", false)]
+    [InlineData("false", false)]
+    [InlineData("true", true)]
+    [InlineData("invalid-section", false)]
+    public async Task ServerCertificateValidation_RequiresValidExplicitOptIn(string configuration, bool acceptsUntrustedCertificate)
+    {
+        const string section = "LPSAppSettings:HttpClient:";
+        var settings = new Dictionary<string, string?>();
+        if (configuration != "missing-section")
+        {
+            settings[section + "ClientTimeoutInSeconds"] = configuration == "invalid-section" ? "0" : "17";
+            settings[section + "PooledConnectionLifeTimeInSeconds"] = "60";
+            settings[section + "PooledConnectionIdleTimeoutInSeconds"] = "30";
+            settings[section + "MaxConnectionsPerServer"] = "10";
+            settings[section + "HeaderValidationMode"] = nameof(HeaderValidationMode.Lenient);
+            settings[section + "AllowHostOverride"] = "false";
+            if (configuration != "missing-option")
+                settings[section + "AllowInvalidServerCertificates"] = configuration == "false" ? "false" : "true";
+        }
+
+        var logger = new Mock<ILogger>();
+        using var host = new HostBuilder()
+            .ConfigureAppConfiguration((_, builder) => builder.AddInMemoryCollection(settings))
+            .ConfigureServices((_, services) => services.AddSingleton(logger.Object))
+            .UseHttpClient()
+            .Build();
+        var config = Assert.IsType<HttpClientConfiguration>(
+            host.Services.GetRequiredService<IClientConfiguration<HttpRequest>>());
+        var usesDefaults = configuration is "missing-section" or "invalid-section";
+        Assert.Equal(usesDefaults ? HttpClientConfiguration.GetDefaultInstance().Timeout : TimeSpan.FromSeconds(17), config.Timeout);
+        logger.Verify(log => log.Log(It.IsAny<string>(), It.Is<string>(message =>
+            message.Contains("server certificate validation is disabled")), LPSLoggingLevel.Warning, CancellationToken.None),
+            acceptsUntrustedCertificate ? Times.Once() : Times.Never());
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var certificate = CreateCertificate();
+        var requests = 0;
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options =>
+            options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.UseHttps(certificate)));
+        await using var app = builder.Build();
+        app.Run(async context =>
+        {
+            Interlocked.Increment(ref requests);
+            await context.Response.WriteAsync("OK", context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+
+        using var handler = HttpClientTransportFactory.CreateHandler(config, new CookieContainer());
+        handler.UseProxy = false;
+        using var client = new HttpClient(handler);
+        if (acceptsUntrustedCertificate)
+            Assert.Equal("OK", await client.GetStringAsync(address, deadline.Token));
+        else
+            Assert.Equal(HttpRequestError.SecureConnectionError, (await Assert.ThrowsAsync<HttpRequestException>(
+                () => client.GetStringAsync(address, deadline.Token))).HttpRequestError);
+        Assert.Equal(acceptsUntrustedCertificate ? 1 : 0, Volatile.Read(ref requests));
     }
 
     [Fact]

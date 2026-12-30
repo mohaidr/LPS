@@ -81,32 +81,36 @@ namespace LPS.UI.Common.Extensions
                 lpsHttpClientOptions ??= hostContext.Configuration.GetSection(HttpClientConfigSection).Get<HttpClientOptions>();
 
                 services.AddSingleton<IClientConfiguration<HttpRequest>>(serviceProvider =>
-                {
-                    var (validOptions, isValid) = ValidateOptions(
-                        lpsHttpClientOptions,
-                        hostContext,
-                        new HttpClientValidator(),
-                        HttpClientConfigSection);
-
-                    var fileLogger = serviceProvider.GetRequiredService<ILogger>();
-
-                    HttpClientConfiguration instance;
-                    if (isValid && validOptions != null)
-                    {
-                        instance = MapToHttpClientConfiguration(validOptions);
-                    }
-                    else
-                    {
-                        LogConfigurationIssue(fileLogger, "Http Client", HttpClientConfigSection, validOptions == null);
-                        instance = HttpClientConfiguration.GetDefaultInstance();
-                    }
-
-                    LogAppliedConfiguration(instance, !isValid || validOptions == null, "LPS Http Client", fileLogger);
-                    return instance;
-                });
+                    ResolveHttpClientConfiguration(lpsHttpClientOptions, serviceProvider.GetRequiredService<ILogger>()));
             });
 
             return hostBuilder;
+        }
+
+        internal static HttpClientConfiguration ResolveHttpClientConfiguration(HttpClientOptions? options, ILogger logger)
+        {
+            if (options == null)
+            {
+                return UseDefaults($"{HttpClientConfigSection} section is missing.");
+            }
+            var validation = new HttpClientValidator().Validate(options);
+            if (!validation.IsValid)
+                return UseDefaults($"{HttpClientConfigSection} settings are invalid: {validation}");
+
+            var config = MapToHttpClientConfiguration(options);
+            if (config.AllowInvalidServerCertificates)
+                logger.Log(DefaultLogEventId,
+                    "HTTP client server certificate validation is disabled by LPSAppSettings:HttpClient:AllowInvalidServerCertificates. Use only in isolated test environments.",
+                    LPSLoggingLevel.Warning);
+            return config;
+
+            HttpClientConfiguration UseDefaults(string reason)
+            {
+                logger.Log(DefaultLogEventId, $"{reason} Default HTTP client settings will be applied.", LPSLoggingLevel.Warning);
+                var defaults = HttpClientConfiguration.GetDefaultInstance();
+                LogAppliedConfiguration(defaults, true, "LPS Http Client", logger);
+                return defaults;
+            }
         }
 
         public static IHostBuilder UseWatchdog(this IHostBuilder hostBuilder, WatchdogOptions? watchdogOptions = null)
@@ -325,7 +329,8 @@ namespace LPS.UI.Common.Extensions
                 allowHostOverride: options.AllowHostOverride!.Value,
                 serverTimeHeader: options.ServerTimeHeader,
                 serverTimeFormat: options.ServerTimeFormat ?? ServerTimeFormat.Auto,
-                logRequestBody: options.LogRequestBody ?? false);
+                logRequestBody: options.LogRequestBody ?? false,
+                allowInvalidServerCertificates: options.AllowInvalidServerCertificates ?? false);
         }
 
 

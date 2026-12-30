@@ -41,12 +41,18 @@ using DomainRequest = LPS.Domain.HttpRequest;
 namespace LPS.UI.Core.Web.Services;
 
 public sealed class WorkspaceRequestService(
-    HttpClient client,
     IWorkspaceSettingsService settings,
     ILogger<WorkspaceRequestService> diagnostics,
     IWorkspacePreviewCookies? previewCookies = null) : IWorkspaceRequestService, IWorkspaceSequenceRequestService
 {
     private const int MaximumBodyBytes = 1024 * 1024;
+    private Func<HttpClientConfiguration, CookieContainer?, X509Certificate2?, HttpClient> CreatePreviewClient { get; }
+        = HttpClientTransportFactory.CreatePreview;
+
+    internal WorkspaceRequestService(IWorkspaceSettingsService settings, ILogger<WorkspaceRequestService> diagnostics,
+        IWorkspacePreviewCookies? previewCookies, Func<HttpClientConfiguration, CookieContainer?, X509Certificate2?, HttpClient> createPreviewClient)
+        : this(settings, diagnostics, previewCookies)
+        => CreatePreviewClient = createPreviewClient;
 
     public async Task<WorkspaceRequestResult> SendAsync(HttpRequestDto request, CancellationToken token, Guid? cookieSession = null)
     {
@@ -98,12 +104,12 @@ public sealed class WorkspaceRequestService(
         IEnumerable<(VariableDto Variable, string Path)> definitions, CancellationToken token,
         HttpIterationDto? iteration = null, Guid? cookieSession = null)
     {
+        var logger = new PreviewLogger(diagnostics);
+        var config = HostingExtensions.ResolveHttpClientConfiguration((await settings.GetAsync(token)).Settings.HttpClient, logger);
         var jar = cookieSession is Guid session
             ? (previewCookies ?? throw new InvalidOperationException("Workspace preview cookies are not configured.")).GetOrCreate(session)
             : null;
-        // HttpClientFactory handlers are shared. Use the tab's jar only on a preview-owned handler.
-        using var cookieClient = jar == null ? null : new HttpClient(CreatePreviewHandler(jar)) { Timeout = client.Timeout };
-        var logger = new PreviewLogger(diagnostics);
+        using var client = CreatePreviewClient(config, jar, null);
         var operation = new RuntimeOperationIdProvider();
         var sessions = new SessionManager(operation, logger);
         var variables = new VariableManager(operation, logger);
@@ -140,11 +146,6 @@ public sealed class WorkspaceRequestService(
                     $"Variable '{definition.Name}' could not be resolved as {definition.As}. Check its value and any referenced variables or methods.")]);
             }
         }
-        var httpSettings = (await settings.GetAsync(token)).Settings.HttpClient;
-        var defaults = HttpClientConfiguration.GetDefaultInstance();
-        var config = new HttpClientConfiguration(defaults.PooledConnectionLifetime, defaults.PooledConnectionIdleTimeout,
-            defaults.MaxConnectionsPerServer, client.Timeout, httpSettings?.HeaderValidationMode ?? defaults.HeaderMode,
-            httpSettings?.AllowHostOverride ?? defaults.AllowHostOverride);
         var messages = new MessageService(new HttpHeadersService(config, resolver), logger, operation,
             new MemoryCacheService<long>(memory), resolver);
         var sanitization = new UrlSanitizationService();
@@ -152,7 +153,7 @@ public sealed class WorkspaceRequestService(
             new ResponsePersistenceFactory(operation, logger, bodies, sanitization), null, sanitization, null);
         IHttpPreviewClientService engine = new HttpPreviewClientService(config, logger, operation, bodies,
             new MemoryCacheService<IHttpResponseVariableHolder>(memory), sessions, messages,
-            responses, variables, resolver, cookieClient ?? client);
+            responses, variables, resolver, client);
         var mapper = new MapperConfiguration(configuration =>
             configuration.AddProfile(new DtoToCommandProfile(resolver, engine.SessionId)),
             Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance).CreateMapper();
@@ -203,7 +204,7 @@ public sealed class WorkspaceRequestService(
                     {
                         using var certificate = LoadCertificate(request);
                         using var certificateClient = certificate == null ? null
-                            : new HttpClient(CreatePreviewHandler(jar, certificate)) { Timeout = client.Timeout };
+                            : CreatePreviewClient(config, jar, certificate);
                         var started = Stopwatch.GetTimestamp();
                         try
                         {
@@ -363,19 +364,6 @@ public sealed class WorkspaceRequestService(
         return certificate;
     }
 
-    internal static SocketsHttpHandler CreatePreviewHandler(CookieContainer? jar = null, X509Certificate2? certificate = null)
-    {
-        var handler = new SocketsHttpHandler
-        {
-            AllowAutoRedirect = false,
-            UseCookies = jar != null,
-            AutomaticDecompression = DecompressionMethods.All
-        };
-        if (jar != null) handler.CookieContainer = jar;
-        if (certificate != null) handler.SslOptions.ClientCertificates = new X509CertificateCollection { certificate };
-        return handler;
-    }
-
     private sealed class PreviewPlaceholderProcessor(
         PlaceholderProcessor inner, CancellationToken operationToken) : IPlaceholderProcessor
     {
@@ -463,19 +451,23 @@ public sealed class WorkspaceRequestService(
 
     private sealed class PreviewLogger(Microsoft.Extensions.Logging.ILogger diagnostics) : DomainLogger
     {
+        public bool IsEnabled(LPSLoggingLevel level) => diagnostics.IsEnabled(ToLogLevel(level));
+
         public void Log(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
             => Log(message, level, token);
         public void Log(string message, LPSLoggingLevel level, CancellationToken token = default)
-        {
-            diagnostics.Log(level switch
+            => diagnostics.Log(ToLogLevel(level), "{Message}", message);
+
+        private static LogLevel ToLogLevel(LPSLoggingLevel level)
+            => level switch
             {
                 LPSLoggingLevel.Verbose => LogLevel.Debug,
                 LPSLoggingLevel.Information => LogLevel.Information,
                 LPSLoggingLevel.Warning => LogLevel.Warning,
                 LPSLoggingLevel.Error => LogLevel.Error,
                 _ => LogLevel.Critical
-            }, "{Message}", message);
-        }
+            };
+
         public Task LogAsync(string eventId, string message, LPSLoggingLevel level, CancellationToken token = default)
         {
             Log(eventId, message, level, token);

@@ -56,8 +56,7 @@ internal static class WebUiHost
         // Recorded sessions can be large HAR files; raise the multipart limit above Kestrel/MVC's
         // conservative defaults (the import endpoint itself carries a matching [RequestSizeLimit]).
         builder.Services.Configure<FormOptions>(options => options.MultipartBodyLengthLimit = 200_000_000);
-        builder.Services.AddHttpClient<WorkspaceRequestService>(client => client.Timeout = TimeSpan.FromSeconds(30))
-            .ConfigurePrimaryHttpMessageHandler(() => WorkspaceRequestService.CreatePreviewHandler());
+        builder.Services.AddTransient<WorkspaceRequestService>();
         builder.Services.AddSingleton<IWorkspaceSettingsService>(new WorkspaceSettingsService(LPS.Infrastructure.Common.AppConstants.AppSettingsFileLocation));
         builder.Services.AddSingleton<WorkspaceRunService>();
         builder.Services.AddSingleton<IWorkspaceRunService>(provider => provider.GetRequiredService<WorkspaceRunService>());

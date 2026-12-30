@@ -1,5 +1,6 @@
 using FluentValidation;
 using LPS.UI.Common.DTOs;
+using LPS.UI.Common.Options;
 using LPS.UI.Core.Web;
 using LPS.UI.Core.Web.Models;
 using LPS.UI.Core.Web.Services;
@@ -269,14 +270,20 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Single(Directory.GetFiles(_directory));
     }
 
-    private static WorkspaceRequestService CreateRequestService(HttpClient client,
+    private static WorkspaceRequestService CreateRequestService(HttpMessageHandler handler,
         Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>? diagnostics = null,
-        IWorkspacePreviewCookies? previewCookies = null)
+        Action<HttpClient>? configureClient = null)
     {
         var settings = new Mock<IWorkspaceSettingsService>();
         settings.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings(), false));
-        return new WorkspaceRequestService(client, settings.Object, diagnostics ?? NullLogger<WorkspaceRequestService>.Instance, previewCookies);
+        return new WorkspaceRequestService(settings.Object, diagnostics ?? NullLogger<WorkspaceRequestService>.Instance, null,
+            (_, _, _) =>
+            {
+                var client = new HttpClient(handler, disposeHandler: false);
+                configureClient?.Invoke(client);
+                return client;
+            });
     }
 
     [Fact]
@@ -302,17 +309,20 @@ public class WorkspaceServiceTests : IDisposable
         });
         await app.StartAsync(deadline.Token);
         var url = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-        using var client = new HttpClient(WorkspaceRequestService.CreatePreviewHandler()) { Timeout = TimeSpan.FromSeconds(5) };
         using var jars = new WorkspacePreviewCookies();
+        var settings = new Mock<IWorkspaceSettingsService>();
+        settings.Setup(value => value.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings(), false));
+        var service = new WorkspaceRequestService(settings.Object, NullLogger<WorkspaceRequestService>.Instance, jars);
         var session = Guid.NewGuid();
         HttpRequestDto Page(string path) => new() { URL = url + path, HttpMethod = "GET", HttpVersion = "1.1" };
         Task<WorkspaceRequestResult> Send(string path, Guid? scope) =>
-            CreateRequestService(client, previewCookies: jars).SendAsync(Page(path), deadline.Token, scope);
+            service.SendAsync(Page(path), deadline.Token, scope);
 
         var set = await Send("/scope/set", session);
         Assert.Equal(308, set.StatusCode);
         Assert.Equal("none", set.Body);
-        var results = await CreateRequestService(client, previewCookies: jars).SendAsync(new HttpIterationDto
+        var results = await service.SendAsync(new HttpIterationDto
         {
             Name = "Cookie sequence",
             Mode = "R",
@@ -433,8 +443,7 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal(url, message.RequestUri!.AbsoluteUri);
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object);
-        Assert.Equal(200, (await CreateRequestService(client).SendAsync(request, CancellationToken.None)).StatusCode);
+        Assert.Equal(200, (await CreateRequestService(handler.Object).SendAsync(request, CancellationToken.None)).StatusCode);
 
         var resolver = new Mock<IPlaceholderResolverService>();
         resolver.Setup(service => service.ResolvePlaceholdersAsync<string>(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -540,8 +549,7 @@ public class WorkspaceServiceTests : IDisposable
                 }
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         for (var index = 0; index < 2; index++)
         {
             var result = await service.SendAsync(request, CancellationToken.None);
@@ -561,8 +569,7 @@ public class WorkspaceServiceTests : IDisposable
         var handler = new Mock<HttpMessageHandler>();
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(new HttpResponseMessage(HttpStatusCode.OK));
-        using var client = new HttpClient(handler.Object);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         var request = new HttpRequestDto { URL = "http://example.test", HttpMethod = "POST", HttpVersion = "1.1", Payload = new() { File = Path.Combine(_directory, "missing.bin") } };
         var error = await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
         Assert.Contains("does not exist", error.Message);
@@ -638,7 +645,8 @@ public class WorkspaceServiceTests : IDisposable
     {
         using var certificate = CreateCertificate(client: true);
         using var serverCertificate = CreateCertificate(client: false);
-        using var handler = WorkspaceRequestService.CreatePreviewHandler(certificate: certificate);
+        using var handler = HttpClientTransportFactory.CreateHandler(HttpClientConfiguration.GetDefaultInstance(),
+            null, certificate, preview: true);
         Assert.Null(handler.SslOptions.RemoteCertificateValidationCallback);
         // Only this loopback test trusts its generated, self-signed server certificate.
         handler.SslOptions.RemoteCertificateValidationCallback = (_, remote, _, _) => remote?.GetCertHashString() == serverCertificate.Thumbprint;
@@ -674,11 +682,66 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Request_AppliesCurrentServerCertificatePolicyToEachPreviewTransport()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var serverCertificate = CreateCertificate(client: false);
+        using var clientCertificate = CreateCertificate(client: true);
+        Directory.CreateDirectory(_directory);
+        var certificatePath = Path.Combine(_directory, "client.pfx");
+        await File.WriteAllBytesAsync(certificatePath, clientCertificate.Export(X509ContentType.Pfx), deadline.Token);
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, endpoint =>
+            endpoint.UseHttps(serverCertificate, tls =>
+            {
+                tls.ClientCertificateMode = Microsoft.AspNetCore.Server.Kestrel.Https.ClientCertificateMode.AllowCertificate;
+                tls.ClientCertificateValidation = (certificate, _, _) => certificate.Thumbprint == clientCertificate.Thumbprint;
+            })));
+        await using var app = builder.Build();
+        var received = new ConcurrentQueue<string?>();
+        app.Run(async context =>
+        {
+            received.Enqueue(context.Connection.ClientCertificate?.Thumbprint);
+            await context.Response.WriteAsync("OK", context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+
+        var options = ValidHttpClientOptions();
+        using var jars = new WorkspacePreviewCookies();
+        var session = Guid.NewGuid();
+        var service = new WorkspaceRequestService(PreviewSettings(options).Object, NullLogger<WorkspaceRequestService>.Instance, jars);
+        HttpRequestDto Request(string? path = null) => new()
+        {
+            URL = address, HttpMethod = "GET", HttpVersion = "1.1", ClientCertificatePath = path
+        };
+        Task<WorkspaceRequestResult> Send(string? path = null, Guid? cookieSession = null)
+            => service.SendAsync(Request(path), deadline.Token, cookieSession);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => Send());
+        Assert.Empty(received);
+
+        options.AllowInvalidServerCertificates = true;
+        Assert.Equal(200, (await Send()).StatusCode);
+        Assert.Equal(200, (await Send(cookieSession: session)).StatusCode);
+        Assert.Equal(200, (await Send(certificatePath, session)).StatusCode);
+        Assert.Equal(new[] { null, null, clientCertificate.Thumbprint }, received.ToArray());
+
+        options.ClientTimeoutInSeconds = 0;
+        await Assert.ThrowsAsync<HttpRequestException>(() => Send(cookieSession: session));
+        options.ClientTimeoutInSeconds = 5;
+        options.AllowInvalidServerCertificates = false;
+        await Assert.ThrowsAsync<HttpRequestException>(() => Send(certificatePath, session));
+        Assert.Equal(3, received.Count);
+    }
+
+    [Fact]
     public async Task Request_CertificateErrorsAreActionableAndHttpIsRejectedWithoutSending()
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         var request = new HttpRequestDto { URL = "http://example.test", HttpMethod = "GET", ClientCertificatePath = Path.Combine(_directory, "missing.pfx") };
         var error = await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
         Assert.Contains("HTTPS", error.Message);
@@ -738,23 +801,23 @@ public class WorkspaceServiceTests : IDisposable
                 if (method is "POST" or "PUT" or "PATCH") Assert.Equal(Encoding.UTF8.GetBytes(raw), previewBody);
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object);
-        await CreateRequestService(client).SendAsync(request, CancellationToken.None);
+        await CreateRequestService(handler.Object).SendAsync(request, CancellationToken.None);
         handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     [Fact]
     public async Task Request_UsesCurrentHeaderSettingsBeforeSending()
     {
-        var current = new WorkspaceSettings { HttpClient = new() { HeaderValidationMode = HeaderValidationMode.Strict } };
+        var current = new WorkspaceSettings { HttpClient = ValidHttpClientOptions() };
+        current.HttpClient.HeaderValidationMode = HeaderValidationMode.Strict;
         var settings = new Mock<IWorkspaceSettingsService>();
         settings.Setup(service => service.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => new WorkspaceSettingsResponse("settings.json", current, false));
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = new WorkspaceRequestService(client, settings.Object, NullLogger<WorkspaceRequestService>.Instance);
+        var service = new WorkspaceRequestService(settings.Object, NullLogger<WorkspaceRequestService>.Instance, null,
+            (config, _, _) => new HttpClient(handler.Object, disposeHandler: false) { Timeout = config.Timeout });
         var request = new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Draft"] = "yes" } };
         await Assert.ThrowsAsync<ArgumentException>(() => service.SendAsync(request, CancellationToken.None));
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
@@ -762,6 +825,87 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(200, (await service.SendAsync(request, CancellationToken.None)).StatusCode);
         handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
         settings.Verify(value => value.GetAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    private static HttpClientOptions ValidHttpClientOptions() => new()
+    {
+        ClientTimeoutInSeconds = 5,
+        PooledConnectionLifeTimeInSeconds = 60,
+        PooledConnectionIdleTimeoutInSeconds = 30,
+        MaxConnectionsPerServer = 10,
+        HeaderValidationMode = HeaderValidationMode.Lenient,
+        AllowHostOverride = false
+    };
+
+    private static Mock<IWorkspaceSettingsService> PreviewSettings(HttpClientOptions options)
+    {
+        var settings = new Mock<IWorkspaceSettingsService>();
+        settings.Setup(value => value.GetAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new WorkspaceSettingsResponse("settings.json", new WorkspaceSettings { HttpClient = options }, false));
+        return settings;
+    }
+
+    [Fact]
+    public async Task Request_UsesTheConfiguredTimeoutWithoutChangingCallerCancellation()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var options = ValidHttpClientOptions();
+        options.ClientTimeoutInSeconds = 1;
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.ClearProviders();
+        await using var app = builder.Build();
+        app.Run(async context =>
+        {
+            await context.Response.StartAsync(context.RequestAborted);
+            await context.Response.Body.FlushAsync(context.RequestAborted);
+            await Task.Delay(Timeout.Infinite, context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+        var service = new WorkspaceRequestService(PreviewSettings(options).Object, NullLogger<WorkspaceRequestService>.Instance);
+        var request = new HttpRequestDto { URL = address, HttpMethod = "GET", HttpVersion = "1.1" };
+
+        await Assert.ThrowsAsync<TimeoutException>(() => service.SendAsync(request, deadline.Token));
+        Assert.False(deadline.IsCancellationRequested);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Request_AppliesGlobalBodyLoggingWithoutShrinkingTheRequestPreview(bool logRequestBody)
+    {
+        const int logLimit = 16 * 1024;
+        var raw = new string('x', logLimit) + "request-preview-only";
+        var options = ValidHttpClientOptions();
+        options.LogRequestBody = logRequestBody;
+        var diagnostics = new Mock<ILogger<WorkspaceRequestService>>();
+        diagnostics.Setup(value => value.IsEnabled(LogLevel.Debug)).Returns(true);
+        var handler = new Mock<HttpMessageHandler>();
+        handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
+            .Returns<HttpRequestMessage, CancellationToken>(async (message, token) =>
+            {
+                await message.Content!.CopyToAsync(Stream.Null, token);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+        var service = new WorkspaceRequestService(PreviewSettings(options).Object, diagnostics.Object, null,
+            (config, _, _) => new HttpClient(handler.Object, disposeHandler: false) { Timeout = config.Timeout });
+        var result = await service.SendAsync(new HttpRequestDto
+        {
+            URL = "http://example.test/", HttpMethod = "POST", HttpVersion = "1.1",
+            Payload = new() { Type = Payload.PayloadType.Raw, Raw = raw }
+        }, CancellationToken.None);
+
+        Assert.Equal(raw, result.Request!.Body);
+        var log = Assert.Single(diagnostics.Invocations, call => call.Method.Name == nameof(Microsoft.Extensions.Logging.ILogger.Log)
+            && call.Arguments[2].ToString()!.Contains("Resolved request details", StringComparison.Ordinal));
+        var message = log.Arguments[2].ToString()!;
+        Assert.DoesNotContain("request-preview-only", message);
+        if (logRequestBody)
+            Assert.Contains($"{logLimit} bytes captured (truncated)", message);
+        else
+            Assert.Contains("Request Body: (not logged", message);
     }
 
     [Theory]
@@ -867,8 +1011,7 @@ public class WorkspaceServiceTests : IDisposable
                 response.Headers.Add("X-Reply", "received");
                 return response;
             });
-        using var client = new HttpClient(handler.Object);
-        var result = await CreateRequestService(client).SendAsync(request, CancellationToken.None);
+        var result = await CreateRequestService(handler.Object).SendAsync(request, CancellationToken.None);
         Assert.Equal(422, result.StatusCode);
         Assert.Equal("{\"error\":\"draft response\"}", result.Body);
         Assert.Equal(new[] { "received" }, result.Headers["X-Reply"]);
@@ -890,8 +1033,7 @@ public class WorkspaceServiceTests : IDisposable
     public async Task Request_RejectsInvalidInputsWithoutSending(string url, string method, string version)
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        await Assert.ThrowsAsync<ArgumentException>(() => CreateRequestService(client).SendAsync(
+        await Assert.ThrowsAsync<ArgumentException>(() => CreateRequestService(handler.Object).SendAsync(
             new HttpRequestDto { URL = url, HttpMethod = method, HttpVersion = version }, CancellationToken.None));
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
@@ -909,8 +1051,7 @@ public class WorkspaceServiceTests : IDisposable
                 content.Headers.ContentType = new("application/octet-stream");
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
             });
-        using var client = new HttpClient(handler.Object);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, CancellationToken.None);
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, CancellationToken.None);
         Assert.True(result.Truncated);
         Assert.Equal(1024 * 1024, result.BodyBytes);
         Assert.Equal("base64", result.BodyEncoding);
@@ -933,8 +1074,7 @@ public class WorkspaceServiceTests : IDisposable
                 content.Headers.ContentType = new("text/plain") { CharSet = charset };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
             });
-        using var client = new HttpClient(handler.Object);
-        var result = await CreateRequestService(client).SendAsync(
+        var result = await CreateRequestService(handler.Object).SendAsync(
             new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, CancellationToken.None);
         Assert.Equal("text", result.BodyEncoding);
         Assert.Equal(text, result.Body);
@@ -955,8 +1095,8 @@ public class WorkspaceServiceTests : IDisposable
         var handler = new Mock<HttpMessageHandler>();
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream.Object) });
-        using var client = new HttpClient(handler.Object) { Timeout = TimeSpan.FromMilliseconds(100) };
-        await Assert.ThrowsAsync<TimeoutException>(() => CreateRequestService(client).SendAsync(
+        var service = CreateRequestService(handler.Object, configureClient: client => client.Timeout = TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAsync<TimeoutException>(() => service.SendAsync(
             new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, CancellationToken.None));
     }
 
@@ -972,8 +1112,7 @@ public class WorkspaceServiceTests : IDisposable
                 await Task.Delay(Timeout.Infinite, token);
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object);
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateRequestService(client).SendAsync(
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateRequestService(handler.Object).SendAsync(
             new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, cancellation.Token));
     }
 
@@ -985,7 +1124,7 @@ public class WorkspaceServiceTests : IDisposable
             { "OtherRoot": { "Keep": true }, "LPSAppSettings": {
               "FileLogger": { "LogFilePath": "logs/lpslog.log", "ConsoleLogingLevel": 1, "EnableConsoleLogging": true, "DisableConsoleErrorLogging": true, "DisableFileLogging": false, "LoggingLevel": 0 },
               "Watchdog": { "MaxMemoryMB": 5000, "CoolDownMemoryMB": 4000, "MaxCPUPercentage": 80, "CoolDownCPUPercentage": 60, "CoolDownRetryTimeInMs": 100, "MaxConcurrentConnectionsCountPerHostName": 3000, "CoolDownConcurrentConnectionsCountPerHostName": 1500, "MaxCoolingPeriod": 30, "ResumeCoolingAfter": 90, "SuspensionMode": 0, "FutureOption": 42 },
-              "HttpClient": { "ClientTimeoutInSeconds": 60, "PooledConnectionLifeTimeInSeconds": 1500, "PooledConnectionIdleTimeoutInSeconds": 350, "MaxConnectionsPerServer": 3000, "HeaderValidationMode": "RawPassthrough", "AllowHostOverride": false },
+              "HttpClient": { "ClientTimeoutInSeconds": 60, "PooledConnectionLifeTimeInSeconds": 1500, "PooledConnectionIdleTimeoutInSeconds": 350, "MaxConnectionsPerServer": 3000, "HeaderValidationMode": "RawPassthrough", "AllowHostOverride": false, "AllowInvalidServerCertificates": true },
               "Dashboard": { "BuiltInDashboard": true, "Port": 8009, "RefreshRate": 3 },
               "InfluxDB": { "Enabled": false, "Url": "https://influx.example", "Token": "test-token", "Organization": "LPS", "Bucket": "LPS_Metrics" },
               "Cluster": { "GRPCPort": 5001 }
@@ -1021,6 +1160,7 @@ public class WorkspaceServiceTests : IDisposable
         using var run = JsonDocument.Parse(await File.ReadAllTextAsync(copied));
         Assert.Equal(6000, run.RootElement.GetProperty("LPSAppSettings").GetProperty("Watchdog").GetProperty("MaxMemoryMB").GetInt32());
         Assert.True(run.RootElement.GetProperty("LPSAppSettings").GetProperty("InfluxDB").GetProperty("Enabled").GetBoolean());
+        Assert.True(run.RootElement.GetProperty("LPSAppSettings").GetProperty("HttpClient").GetProperty("AllowInvalidServerCertificates").GetBoolean());
         Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
     }
 
@@ -2215,8 +2355,7 @@ public class WorkspaceServiceTests : IDisposable
                 new() { URL = "${Cart.Body.next}", HttpMethod = "GET", HttpVersion = "1.1" }
             }
         };
-        using var client = new HttpClient(handler.Object);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
 
         var results = await service.SendAsync(iteration, CancellationToken.None);
 
@@ -2284,8 +2423,7 @@ public class WorkspaceServiceTests : IDisposable
             ]
         };
         var original = JsonSerializer.Serialize(iteration);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         var results = await service.SendAsync(iteration, [new() { Name = "Stage", Value = "0", As = "Int" }], CancellationToken.None);
 
         Assert.Equal(new[] { "/first", "/error", "/last" }, sent);
@@ -2315,8 +2453,7 @@ public class WorkspaceServiceTests : IDisposable
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
         var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = CreateRequestService(client, diagnostics.Object);
+        var service = CreateRequestService(handler.Object, diagnostics.Object);
         var before = new List<string> { $"${{setvariableif(variable=SkipCheck, condition=true, value={skip.ToString().ToLowerInvariant()}, as=bool)}}" };
         var request = new HttpRequestDto
         {
@@ -2384,8 +2521,7 @@ public class WorkspaceServiceTests : IDisposable
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("final") });
             });
         var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = CreateRequestService(client, diagnostics.Object);
+        var service = CreateRequestService(handler.Object, diagnostics.Object);
         var request = new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET",
@@ -2432,8 +2568,7 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal(refresh ? "token-2" : "token-1", message.Headers.GetValues("X-Token").Single());
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        var results = await CreateRequestService(handler.Object).SendAsync(new HttpIterationDto
         {
             Name = "Retry captures", HttpRequest = null,
             HttpRequests =
@@ -2474,8 +2609,7 @@ public class WorkspaceServiceTests : IDisposable
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage((HttpStatusCode)status) { Content = new StringContent($"attempt-{++attempts}") });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET",
             Retry = new() { MaxRetries = "2", DelayInMs = "1", Strategy = "Exponential", MaxDelayInMs = "2" }
@@ -2500,8 +2634,7 @@ public class WorkspaceServiceTests : IDisposable
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("old") });
                 return Task.FromException<HttpResponseMessage>(new HttpRequestException($"Transport failure {attempts}."));
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => CreateRequestService(client).SendAsync(
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => CreateRequestService(handler.Object).SendAsync(
             new HttpIterationDto
             {
                 Name = "Retry failure", HttpRequest = null,
@@ -2522,8 +2655,7 @@ public class WorkspaceServiceTests : IDisposable
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET",
             Retry = new() { StopIf = "true", If = "invalid expression =", MaxRetries = "2", DelayInMs = "1" }
@@ -2540,9 +2672,8 @@ public class WorkspaceServiceTests : IDisposable
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
         var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
         using var cancellation = new CancellationTokenSource();
-        var send = CreateRequestService(client, diagnostics.Object).SendAsync(new HttpRequestDto
+        var send = CreateRequestService(handler.Object, diagnostics.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET", After = ["${AfterRetryMarker}"],
             Retry = new() { MaxRetries = "2", DelayInMs = int.MaxValue.ToString() }
@@ -2568,8 +2699,7 @@ public class WorkspaceServiceTests : IDisposable
                 if (++attempts == 1) await Task.Delay(250, token);
                 return new HttpResponseMessage(attempts == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET", ThinkTime = "200",
             Retry = new() { MaxRetries = "1", DelayInMs = "200" }
@@ -2591,8 +2721,7 @@ public class WorkspaceServiceTests : IDisposable
         bool sequence, string maximum, string strategy, string delay, string cap)
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         var request = new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET",
@@ -2631,8 +2760,7 @@ public class WorkspaceServiceTests : IDisposable
                 throw new HttpRequestException("Test transport failure.");
             });
         var diagnostics = new Mock<Microsoft.Extensions.Logging.ILogger<WorkspaceRequestService>>();
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var send = CreateRequestService(client, diagnostics.Object).SendAsync(new HttpRequestDto
+        var send = CreateRequestService(handler.Object, diagnostics.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET", After = ["${AfterFailureMarker}"]
         }, cancellation.Token);
@@ -2678,9 +2806,9 @@ public class WorkspaceServiceTests : IDisposable
                 }
             ]
         };
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        client.DefaultRequestHeaders.Add("X-Client-Default", "present");
-        var results = await CreateRequestService(client).SendAsync(iteration, CancellationToken.None);
+        var service = CreateRequestService(handler.Object,
+            configureClient: client => client.DefaultRequestHeaders.Add("X-Client-Default", "present"));
+        var results = await service.SendAsync(iteration, CancellationToken.None);
         var result = results[1];
         var sent = Assert.IsType<WorkspaceSentRequest>(result.Request);
         Assert.Equal(402, result.StatusCode);
@@ -2711,8 +2839,7 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal(raw, await request.Content!.ReadAsStringAsync(token));
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://echo.example/post", HttpMethod = "POST",
             Payload = new() { Type = Payload.PayloadType.Raw, Raw = raw }
@@ -2775,9 +2902,7 @@ public class WorkspaceServiceTests : IDisposable
                 }
             }
         };
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-
-        var results = await CreateRequestService(client).SendAsync(iteration, CancellationToken.None);
+        var results = await CreateRequestService(handler.Object).SendAsync(iteration, CancellationToken.None);
 
         Assert.Equal(new[] { "/users/1", "/post", "/get" }, sent);
         Assert.Equal(new int?[] { 200, statusCode, 422 }, results.Select(result => result.StatusCode));
@@ -2801,8 +2926,7 @@ public class WorkspaceServiceTests : IDisposable
                 sentAt.Add(elapsed.Elapsed.TotalMilliseconds);
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("ok") });
             });
-        using var client = new HttpClient(handler.Object);
-        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        var results = await CreateRequestService(handler.Object).SendAsync(new HttpIterationDto
         {
             Name = "Think time", HttpRequest = null,
             HttpRequests = new()
@@ -2822,9 +2946,8 @@ public class WorkspaceServiceTests : IDisposable
     public async Task ThinkTime_SinglePreviewCanBeCancelledBeforeSending()
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
         using var cancellation = new CancellationTokenSource();
-        var preview = CreateRequestService(client).SendAsync(new HttpRequestDto
+        var preview = CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET", ThinkTime = int.MaxValue.ToString()
         }, cancellation.Token);
@@ -2850,9 +2973,8 @@ public class WorkspaceServiceTests : IDisposable
             new WorkspacePlanService(Options, Metadata).SaveAsync(null, plan, CancellationToken.None));
         Assert.Contains(failure.Errors, error => error.PropertyName.EndsWith(".ThinkTime"));
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
         await Assert.ThrowsAsync<ValidationException>(() =>
-            CreateRequestService(client).SendAsync(request, CancellationToken.None));
+            CreateRequestService(handler.Object).SendAsync(request, CancellationToken.None));
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
@@ -2953,8 +3075,7 @@ public class WorkspaceServiceTests : IDisposable
                 replies[user] = request.Headers.GetValues("Authorization").Single();
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         HttpIterationDto sequence(string user) => new()
         {
             Name = "Sequence", HttpRequest = null, BaseUrl = $"https://example.test/{user}",
@@ -3040,8 +3161,7 @@ public class WorkspaceServiceTests : IDisposable
         ];
         var preview = new WorkspaceRequestPreview(iteration, variables, environments, environmentName);
         var original = JsonSerializer.Serialize(preview);
-        using var client = new HttpClient(handler.Object);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
 
         var first = await service.SendAsync(preview, CancellationToken.None);
         var snapshots = JsonSerializer.Serialize(first.Select(result => result.ResolvedVariables));
@@ -3088,8 +3208,7 @@ public class WorkspaceServiceTests : IDisposable
                 bodies.Add(await request.Content!.ReadAsStringAsync(token));
                 return new(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        var results = await CreateRequestService(handler.Object).SendAsync(new HttpIterationDto
         {
             Name = "Bounded resolutions", HttpRequest = null,
             HttpRequests =
@@ -3133,8 +3252,7 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal("", await request.Content!.ReadAsStringAsync(token));
                 return new(HttpStatusCode.OK);
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "POST",
             Payload = new() { Type = 0, Raw = "${" + placeholder + "}" }
@@ -3168,8 +3286,7 @@ public class WorkspaceServiceTests : IDisposable
                 }
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var service = CreateRequestService(client);
+        var service = CreateRequestService(handler.Object);
         var request = new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "GET",
@@ -3191,8 +3308,7 @@ public class WorkspaceServiceTests : IDisposable
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
             .ReturnsAsync(() => new HttpResponseMessage(HttpStatusCode.OK));
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        var results = await CreateRequestService(handler.Object).SendAsync(new HttpIterationDto
         {
             Name = "Skip resolutions", HttpRequest = null,
             HttpRequests =
@@ -3221,8 +3337,7 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Contains(runFailure.Errors, failure => failure.PropertyName == "EnvironmentName");
         Assert.Empty((await runs.ListAsync(CancellationToken.None)).Items);
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var previewFailure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(
+        var previewFailure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(handler.Object).SendAsync(
             new WorkspaceRequestPreview(new HttpIterationDto(), EnvironmentName: name), CancellationToken.None));
         Assert.Contains(previewFailure.Errors, failure => failure.PropertyName == "EnvironmentName");
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
@@ -3235,7 +3350,6 @@ public class WorkspaceServiceTests : IDisposable
     public async Task Environments_PreviewErrorsAddressTheEnvironmentVariable(string name, string type, string value, string field)
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
         var preview = new WorkspaceRequestPreview(new HttpIterationDto
         {
             Name = "Preview", HttpRequest = null,
@@ -3243,7 +3357,7 @@ public class WorkspaceServiceTests : IDisposable
         }, Environments: [new() { Name = "Dev", Variables = [new() { Name = name, As = type, Value = value }] }],
             EnvironmentName: "Dev");
         var failure = await Assert.ThrowsAsync<ValidationException>(() =>
-            CreateRequestService(client).SendAsync(preview, CancellationToken.None));
+            CreateRequestService(handler.Object).SendAsync(preview, CancellationToken.None));
         Assert.Contains(failure.Errors, error => error.PropertyName == $"Environments[0].Variables[0].{field}");
         handler.Protected().Verify("SendAsync", Times.Never(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
@@ -3256,8 +3370,8 @@ public class WorkspaceServiceTests : IDisposable
         var failure = await Assert.ThrowsAsync<ValidationException>(() =>
             new WorkspacePlanService(Options, Metadata).SaveAsync(null, plan, CancellationToken.None));
         Assert.Contains(failure.Errors, error => error.PropertyName == "Environments");
-        using var client = new HttpClient(new Mock<HttpMessageHandler>(MockBehavior.Strict).Object, disposeHandler: false);
-        failure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client).SendAsync(
+        var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
+        failure = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(handler.Object).SendAsync(
             new WorkspaceRequestPreview(new HttpIterationDto(), Environments: plan.Environments.ToArray()), CancellationToken.None));
         Assert.Contains(failure.Errors, error => error.PropertyName == "Environments");
     }
@@ -3273,14 +3387,13 @@ public class WorkspaceServiceTests : IDisposable
         string? name, string type, string value, string field)
     {
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
         var iteration = new HttpIterationDto
         {
             Name = "Preview", HttpRequest = null,
             HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET" }]
         };
 
-        var error = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(client)
+        var error = await Assert.ThrowsAsync<ValidationException>(() => CreateRequestService(handler.Object)
             .SendAsync(iteration, [new() { Name = name!, Value = value, As = type }], CancellationToken.None));
 
         Assert.Contains(error.Errors, failure => failure.PropertyName == $"Variables[0].{field}");
@@ -3301,8 +3414,7 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal(expected, await request.Content!.ReadAsStringAsync(token));
                 return new HttpResponseMessage(HttpStatusCode.UnprocessableEntity) { Content = new StringContent("invalid value") };
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var result = await CreateRequestService(client).SendAsync(new HttpRequestDto
+        var result = await CreateRequestService(handler.Object).SendAsync(new HttpRequestDto
         {
             URL = "https://example.test", HttpMethod = "POST",
             HttpHeaders = new() { ["X-Value"] = $"value:{binding}" },
@@ -3327,7 +3439,6 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal("${Missing}", request.Headers.GetValues("X-Value").Single());
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
         var definition = new VariableDto { Name = "Value", As = "String", Value = "${Missing}" };
         var preview = new WorkspaceRequestPreview(new HttpIterationDto
         {
@@ -3337,7 +3448,7 @@ public class WorkspaceServiceTests : IDisposable
             Environments: environment ? [new() { Name = "Dev", Variables = [definition] }] : [],
             EnvironmentName: environment ? "Dev" : null);
 
-        var result = Assert.Single(await CreateRequestService(client).SendAsync(preview, CancellationToken.None));
+        var result = Assert.Single(await CreateRequestService(handler.Object).SendAsync(preview, CancellationToken.None));
 
         Assert.Equal(200, result.StatusCode);
         Assert.Equal("${Missing}", result.Request!.Headers["X-Value"].Single());
@@ -3354,8 +3465,7 @@ public class WorkspaceServiceTests : IDisposable
                 Assert.Equal("${B}", request.Headers.GetValues("X-Value").Single());
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
             });
-        using var client = new HttpClient(handler.Object, disposeHandler: false);
-        var results = await CreateRequestService(client).SendAsync(new HttpIterationDto
+        var results = await CreateRequestService(handler.Object).SendAsync(new HttpIterationDto
         {
             Name = "Preview", HttpRequest = null,
             HttpRequests = [new() { URL = "https://example.test", HttpMethod = "GET", HttpHeaders = new() { ["X-Value"] = "${A}" } }]

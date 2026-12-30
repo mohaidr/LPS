@@ -65,6 +65,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     ClientTimeoutInSeconds = updatedClientOptions.ClientTimeoutInSeconds ?? _clientOptions.Value.ClientTimeoutInSeconds,
                     HeaderValidationMode = updatedClientOptions.HeaderValidationMode ?? _clientOptions.Value.HeaderValidationMode,
                     AllowHostOverride = updatedClientOptions.AllowHostOverride ?? _clientOptions.Value.AllowHostOverride,
+                    AllowInvalidServerCertificates = _clientOptions.Value.AllowInvalidServerCertificates,
                     ServerTimeHeader = updatedClientOptions.ServerTimeHeader ?? _clientOptions.Value.ServerTimeHeader,
                     ServerTimeFormat = updatedClientOptions.ServerTimeFormat ?? _clientOptions.Value.ServerTimeFormat,
                     LogRequestBody = updatedClientOptions.LogRequestBody ?? _clientOptions.Value.LogRequestBody
@@ -91,6 +92,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     option.ClientTimeoutInSeconds = clientOptions.ClientTimeoutInSeconds;
                     option.HeaderValidationMode = clientOptions.HeaderValidationMode;
                     option.AllowHostOverride = clientOptions.AllowHostOverride;
+                    option.AllowInvalidServerCertificates = clientOptions.AllowInvalidServerCertificates;
                     option.ServerTimeHeader = clientOptions.ServerTimeHeader;
                     option.ServerTimeFormat = clientOptions.ServerTimeFormat;
                     option.LogRequestBody = clientOptions.LogRequestBody;
