@@ -41,12 +41,16 @@ namespace LPS.Infrastructure.LPSClients
             string? serverTimeHeader = null,
             ServerTimeFormat serverTimeFormat = ServerTimeFormat.Auto,
             bool logRequestBody = false,
-            bool allowInvalidServerCertificates = false)
+            bool allowInvalidServerCertificates = false,
+            bool enableMultipleHttp2Connections = true,
+            bool allowAutoRedirect = true)
         {
             PooledConnectionLifetime = pooledConnectionLifetime;
             PooledConnectionIdleTimeout = pooledConnectionIdleTimeout;
             MaxConnectionsPerServer = maxConnectionsPerServer;
             Timeout = timeout;
+            EnableMultipleHttp2Connections = enableMultipleHttp2Connections;
+            AllowAutoRedirect = allowAutoRedirect;
             HeaderMode = headerMode;
             AllowHostOverride = allowHostOverride;
             AllowInvalidServerCertificates = allowInvalidServerCertificates;
@@ -64,6 +68,8 @@ namespace LPS.Infrastructure.LPSClients
         public TimeSpan PooledConnectionIdleTimeout { get; }
         public int MaxConnectionsPerServer { get; }
         public TimeSpan Timeout { get; }
+        public bool EnableMultipleHttp2Connections { get; } = true;
+        public bool AllowAutoRedirect { get; } = true;
 
         /// <summary>
         /// NEW: Controls how request/content headers are validated/applied by the header service.

@@ -1100,8 +1100,10 @@ public class WorkspaceServiceTests : IDisposable
             new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, CancellationToken.None));
     }
 
-    [Fact]
-    public async Task Request_PropagatesCallerCancellation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Request_PropagatesCallerCancellation(bool sequence)
     {
         using var cancellation = new CancellationTokenSource();
         var handler = new Mock<HttpMessageHandler>();
@@ -1112,8 +1114,15 @@ public class WorkspaceServiceTests : IDisposable
                 await Task.Delay(Timeout.Infinite, token);
                 return new HttpResponseMessage(HttpStatusCode.OK);
             });
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateRequestService(handler.Object).SendAsync(
-            new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" }, cancellation.Token));
+        var service = CreateRequestService(handler.Object);
+        var request = new HttpRequestDto { URL = "https://example.test", HttpMethod = "GET" };
+        Task send = sequence ? service.SendAsync(new HttpIterationDto
+        {
+            Name = "Cancel sequence", HttpRequest = null,
+            HttpRequests = [request, new() { URL = "https://example.test/not-sent", HttpMethod = "GET" }]
+        }, cancellation.Token) : service.SendAsync(request, cancellation.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => send);
+        handler.Protected().Verify("SendAsync", Times.Once(), ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>());
     }
 
     private async Task<WorkspaceSettingsService> CreateSettingsServiceAsync()
@@ -1124,7 +1133,7 @@ public class WorkspaceServiceTests : IDisposable
             { "OtherRoot": { "Keep": true }, "LPSAppSettings": {
               "FileLogger": { "LogFilePath": "logs/lpslog.log", "ConsoleLogingLevel": 1, "EnableConsoleLogging": true, "DisableConsoleErrorLogging": true, "DisableFileLogging": false, "LoggingLevel": 0 },
               "Watchdog": { "MaxMemoryMB": 5000, "CoolDownMemoryMB": 4000, "MaxCPUPercentage": 80, "CoolDownCPUPercentage": 60, "CoolDownRetryTimeInMs": 100, "MaxConcurrentConnectionsCountPerHostName": 3000, "CoolDownConcurrentConnectionsCountPerHostName": 1500, "MaxCoolingPeriod": 30, "ResumeCoolingAfter": 90, "SuspensionMode": 0, "FutureOption": 42 },
-              "HttpClient": { "ClientTimeoutInSeconds": 60, "PooledConnectionLifeTimeInSeconds": 1500, "PooledConnectionIdleTimeoutInSeconds": 350, "MaxConnectionsPerServer": 3000, "HeaderValidationMode": "RawPassthrough", "AllowHostOverride": false, "AllowInvalidServerCertificates": true },
+              "HttpClient": { "ClientTimeoutInSeconds": 60, "PooledConnectionLifeTimeInSeconds": 1500, "PooledConnectionIdleTimeoutInSeconds": 350, "MaxConnectionsPerServer": 3000, "EnableMultipleHttp2Connections": false, "AllowAutoRedirect": false, "HeaderValidationMode": "RawPassthrough", "AllowHostOverride": false, "AllowInvalidServerCertificates": true },
               "Dashboard": { "BuiltInDashboard": true, "Port": 8009, "RefreshRate": 3 },
               "InfluxDB": { "Enabled": false, "Url": "https://influx.example", "Token": "test-token", "Organization": "LPS", "Bucket": "LPS_Metrics" },
               "Cluster": { "GRPCPort": 5001 }
@@ -1160,7 +1169,10 @@ public class WorkspaceServiceTests : IDisposable
         using var run = JsonDocument.Parse(await File.ReadAllTextAsync(copied));
         Assert.Equal(6000, run.RootElement.GetProperty("LPSAppSettings").GetProperty("Watchdog").GetProperty("MaxMemoryMB").GetInt32());
         Assert.True(run.RootElement.GetProperty("LPSAppSettings").GetProperty("InfluxDB").GetProperty("Enabled").GetBoolean());
-        Assert.True(run.RootElement.GetProperty("LPSAppSettings").GetProperty("HttpClient").GetProperty("AllowInvalidServerCertificates").GetBoolean());
+        var httpClient = run.RootElement.GetProperty("LPSAppSettings").GetProperty("HttpClient");
+        Assert.True(httpClient.GetProperty("AllowInvalidServerCertificates").GetBoolean());
+        Assert.False(httpClient.GetProperty("EnableMultipleHttp2Connections").GetBoolean());
+        Assert.False(httpClient.GetProperty("AllowAutoRedirect").GetBoolean());
         Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
     }
 
@@ -2621,32 +2633,67 @@ public class WorkspaceServiceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Retries_FinalTransportFailureIsReportedInsteadOfReturningAnEarlierResponse(bool initialResponse)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Retries_SequenceKeepsOtherResponsesWhenTheFinalAttemptFails(bool initialResponse, bool timeout)
     {
         var attempts = 0;
+        var sent = new List<string>();
         var handler = new Mock<HttpMessageHandler>(MockBehavior.Strict);
         handler.Protected().Setup<Task<HttpResponseMessage>>("SendAsync", ItExpr.IsAny<HttpRequestMessage>(), ItExpr.IsAny<CancellationToken>())
-            .Returns<HttpRequestMessage, CancellationToken>((_, _) =>
+            .Returns<HttpRequestMessage, CancellationToken>((message, _) =>
             {
+                var path = message.RequestUri!.AbsolutePath;
+                sent.Add(path);
+                if (path == "/first")
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("""{"token":"keep-me"}""", Encoding.UTF8, "application/json")
+                    });
+                if (path == "/last")
+                {
+                    Assert.Equal("keep-me", message.Headers.GetValues("X-Token").Single());
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created) { Content = new StringContent("last") });
+                }
+                Assert.Equal("/failed", path);
                 if (++attempts == 1 && initialResponse)
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("old") });
-                return Task.FromException<HttpResponseMessage>(new HttpRequestException($"Transport failure {attempts}."));
+                return Task.FromException<HttpResponseMessage>(timeout
+                    ? new TaskCanceledException("Test timeout.")
+                    : new HttpRequestException($"Transport failure {attempts}."));
             });
-        var failure = await Assert.ThrowsAsync<HttpRequestException>(() => CreateRequestService(handler.Object).SendAsync(
-            new HttpIterationDto
-            {
-                Name = "Retry failure", HttpRequest = null,
-                HttpRequests =
-                [
-                    new() { URL = "https://example.test/first", HttpMethod = "GET", Retry = new() { MaxRetries = "2", DelayInMs = "1" } },
-                    new() { URL = "https://example.test/not-sent", HttpMethod = "GET" }
-                ]
-            }, CancellationToken.None));
+        var results = await CreateRequestService(handler.Object).SendAsync(new HttpIterationDto
+        {
+            Name = "Retry failure", HttpRequest = null,
+            HttpRequests =
+            [
+                new() { URL = "https://example.test/first", HttpMethod = "GET", Capture = new() { To = "First", As = "Json" } },
+                new() { URL = "https://example.test/failed", HttpMethod = "GET", Retry = new() { MaxRetries = "2", DelayInMs = "1" } },
+                new() { URL = "https://example.test/last", HttpMethod = "GET", HttpHeaders = new() { ["X-Token"] = "${First.Body.token}" } }
+            ]
+        }, CancellationToken.None);
 
-        Assert.Equal(3, attempts);
-        Assert.Equal("Transport failure 3.", failure.Message);
+        Assert.Equal(new[] { "/first", "/failed", "/failed", "/failed", "/last" }, sent);
+        Assert.Collection(results,
+            first =>
+            {
+                Assert.Equal(200, first.StatusCode);
+                Assert.Contains("keep-me", first.Body);
+            },
+            failed =>
+            {
+                Assert.Null(failed.StatusCode);
+                Assert.False(failed.Skipped);
+                Assert.Empty(failed.Body);
+                Assert.Equal(timeout ? "The API request timed out."
+                    : "The target API could not be reached or returned an invalid response.", failed.Error);
+            },
+            last =>
+            {
+                Assert.Equal(201, last.StatusCode);
+                Assert.Equal("last", last.Body);
+            });
     }
 
     [Fact]

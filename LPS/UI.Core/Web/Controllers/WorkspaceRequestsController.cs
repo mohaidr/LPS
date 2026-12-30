@@ -22,7 +22,7 @@ public sealed class WorkspaceRequestsController(IWorkspaceRequestService request
         [FromHeader(Name = PreviewCookieHeader)] Guid? cookieSession = null)
         => Ok(await requests.SendAsync(request, token, cookieSession));
 
-    /// <summary>Checks pages in order with iteration/page expressions and skipIf, sharing captures in an isolated session.</summary>
+    /// <summary>Checks pages in order with shared captures. A multi-page check returns transport errors alongside other page results.</summary>
     [HttpPost("sequence")]
     [ProducesResponseType(typeof(IReadOnlyList<WorkspaceRequestResult>), 200)]
     [ProducesResponseType(typeof(ProblemDetails), 400)]
@@ -32,7 +32,7 @@ public sealed class WorkspaceRequestsController(IWorkspaceRequestService request
         [FromHeader(Name = PreviewCookieHeader)] Guid? cookieSession = null)
         => Ok(await (sequences ?? throw new InvalidOperationException("Sequence preview is not configured.")).SendAsync(iteration, token, cookieSession));
 
-    /// <summary>Checks draft pages and their expressions using globals, optional environment overrides, and fresh method state.</summary>
+    /// <summary>Checks draft pages with globals and optional environment overrides, returning transport errors per page in multi-page checks.</summary>
     [HttpPost("preview")]
     [ProducesResponseType(typeof(IReadOnlyList<WorkspaceRequestResult>), 200)]
     [ProducesResponseType(typeof(ProblemDetails), 400)]

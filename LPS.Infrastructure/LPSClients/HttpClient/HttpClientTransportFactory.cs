@@ -28,10 +28,11 @@ internal static class HttpClientTransportFactory
             MaxConnectionsPerServer = config.MaxConnectionsPerServer,
             UseCookies = cookies != null,
             CookieContainer = cookies ?? new CookieContainer(),
-            AllowAutoRedirect = !preview,
+            // Test API shows the original redirect response instead of following it.
+            AllowAutoRedirect = !preview && config.AllowAutoRedirect,
             MaxAutomaticRedirections = 5,
-            EnableMultipleHttp2Connections = !preview,
-            AutomaticDecompression = preview ? DecompressionMethods.All : DecompressionMethods.None,
+            EnableMultipleHttp2Connections = config.EnableMultipleHttp2Connections,
+            AutomaticDecompression = DecompressionMethods.All,
             SslOptions =
             {
                 RemoteCertificateValidationCallback = config.AllowInvalidServerCertificates

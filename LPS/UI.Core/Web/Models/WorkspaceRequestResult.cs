@@ -1,6 +1,6 @@
 namespace LPS.UI.Core.Web.Models;
 
-/// <summary>A workspace API check, with bounded HTTP details when sent or a reason when skipped.</summary>
+/// <summary>The outcome of a Workspace API check: bounded HTTP details, a skip reason, or a page error.</summary>
 public sealed record WorkspaceRequestResult(
     int? StatusCode,
     string ReasonPhrase,
@@ -16,7 +16,8 @@ public sealed record WorkspaceRequestResult(
     bool Skipped = false,
     string? SkipReason = null,
     IReadOnlyList<WorkspaceResolvedVariable>? ResolvedVariables = null,
-    bool ResolvedVariablesTruncated = false);
+    bool ResolvedVariablesTruncated = false,
+    string? Error = null);
 
 /// <summary>A bounded copy of an expression and its actual resolved text during one page's execution.</summary>
 public sealed record WorkspaceResolvedVariable(string Expression, string Value, bool Truncated = false);

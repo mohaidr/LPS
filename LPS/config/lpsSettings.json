@@ -25,6 +25,8 @@
       "PooledConnectionLifeTimeInSeconds": 1500,
       "PooledConnectionIdleTimeoutInSeconds": 350,
       "MaxConnectionsPerServer": 3000,
+      "EnableMultipleHttp2Connections": true,
+      "AllowAutoRedirect": true,
       "HeaderValidationMode": "RawPassthrough",
       "AllowHostOverride": false,
       "AllowInvalidServerCertificates": false

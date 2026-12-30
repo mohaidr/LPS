@@ -37,6 +37,8 @@ namespace LPS.Infrastructure.Common.Interfaces
         public TimeSpan PooledConnectionIdleTimeout { get; }
         public int MaxConnectionsPerServer { get; }
         public TimeSpan Timeout { get; }
+        public bool EnableMultipleHttp2Connections { get; }
+        public bool AllowAutoRedirect { get; }
         /// <summary>
         /// NEW: Controls how request/content headers are validated/applied by the header service.
         /// </summary>

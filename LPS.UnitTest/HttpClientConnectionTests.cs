@@ -38,6 +38,8 @@ namespace LPS.UnitTest;
 
 public class HttpClientConnectionTests
 {
+    private const string HttpClientSection = "LPSAppSettings:HttpClient:";
+
     [Theory]
     [InlineData(false, "HTTP/1.1")]
     [InlineData(true, "HTTP/2")]
@@ -152,28 +154,14 @@ public class HttpClientConnectionTests
     [InlineData("invalid-section", false)]
     public async Task ServerCertificateValidation_RequiresValidExplicitOptIn(string configuration, bool acceptsUntrustedCertificate)
     {
-        const string section = "LPSAppSettings:HttpClient:";
-        var settings = new Dictionary<string, string?>();
-        if (configuration != "missing-section")
-        {
-            settings[section + "ClientTimeoutInSeconds"] = configuration == "invalid-section" ? "0" : "17";
-            settings[section + "PooledConnectionLifeTimeInSeconds"] = "60";
-            settings[section + "PooledConnectionIdleTimeoutInSeconds"] = "30";
-            settings[section + "MaxConnectionsPerServer"] = "10";
-            settings[section + "HeaderValidationMode"] = nameof(HeaderValidationMode.Lenient);
-            settings[section + "AllowHostOverride"] = "false";
-            if (configuration != "missing-option")
-                settings[section + "AllowInvalidServerCertificates"] = configuration == "false" ? "false" : "true";
-        }
+        var settings = configuration == "missing-section" ? new Dictionary<string, string?>() : ValidClientSettings();
+        if (configuration == "invalid-section")
+            settings[HttpClientSection + "ClientTimeoutInSeconds"] = "0";
+        if (configuration is not ("missing-section" or "missing-option"))
+            settings[HttpClientSection + "AllowInvalidServerCertificates"] = configuration == "false" ? "false" : "true";
 
         var logger = new Mock<ILogger>();
-        using var host = new HostBuilder()
-            .ConfigureAppConfiguration((_, builder) => builder.AddInMemoryCollection(settings))
-            .ConfigureServices((_, services) => services.AddSingleton(logger.Object))
-            .UseHttpClient()
-            .Build();
-        var config = Assert.IsType<HttpClientConfiguration>(
-            host.Services.GetRequiredService<IClientConfiguration<HttpRequest>>());
+        var config = LoadClientConfiguration(settings, logger.Object);
         var usesDefaults = configuration is "missing-section" or "invalid-section";
         Assert.Equal(usesDefaults ? HttpClientConfiguration.GetDefaultInstance().Timeout : TimeSpan.FromSeconds(17), config.Timeout);
         logger.Verify(log => log.Log(It.IsAny<string>(), It.Is<string>(message =>
@@ -208,6 +196,107 @@ public class HttpClientConnectionTests
         Assert.Equal(acceptsUntrustedCertificate ? 1 : 0, Volatile.Read(ref requests));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    public async Task Redirects_RespectRunSettingsButPreviewShowsTheFirstResponse(bool? allowAutoRedirect)
+    {
+        var settings = ValidClientSettings();
+        if (allowAutoRedirect.HasValue)
+            settings[HttpClientSection + "AllowAutoRedirect"] = allowAutoRedirect.Value.ToString();
+        var config = LoadClientConfiguration(settings);
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.MapGet("/start", () => Results.Redirect("/final", permanent: false, preserveMethod: true));
+        app.MapGet("/final", () => "final response");
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+
+        using var run = HttpClientTransportFactory.Create(config, new CookieContainer());
+        using var preview = HttpClientTransportFactory.CreatePreview(config, null);
+        using var runResponse = await run.GetAsync($"{address}/start", deadline.Token);
+        if (allowAutoRedirect ?? true)
+        {
+            Assert.Equal(HttpStatusCode.OK, runResponse.StatusCode);
+            Assert.Equal("final response", await runResponse.Content.ReadAsStringAsync(deadline.Token));
+        }
+        else
+        {
+            Assert.Equal(HttpStatusCode.TemporaryRedirect, runResponse.StatusCode);
+            Assert.Equal("/final", runResponse.Headers.Location?.OriginalString);
+        }
+
+        using var previewResponse = await preview.GetAsync($"{address}/start", deadline.Token);
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, previewResponse.StatusCode);
+        Assert.Equal("/final", previewResponse.Headers.Location?.OriginalString);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(false, false)]
+    [InlineData(true, null)]
+    [InlineData(true, false)]
+    public async Task Http2_UsesTheConfiguredConnectionPolicyWhenTheFirstStreamIsBusy(bool preview, bool? enableMultiple)
+    {
+        var settings = ValidClientSettings();
+        if (enableMultiple.HasValue)
+            settings[HttpClientSection + "EnableMultipleHttp2Connections"] = enableMultiple.Value.ToString();
+        var config = LoadClientConfiguration(settings);
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.Limits.Http2.MaxStreamsPerConnection = 1;
+            options.Listen(IPAddress.Loopback, 0, endpoint => endpoint.Protocols = HttpProtocols.Http2);
+        });
+        await using var app = builder.Build();
+        app.Run(async context =>
+        {
+            context.Response.Headers["X-Connection"] = context.Connection.Id;
+            if (context.Request.Path == "/hold")
+            {
+                await context.Response.StartAsync(context.RequestAborted);
+                await context.Response.Body.FlushAsync(context.RequestAborted);
+                await releaseFirst.Task.WaitAsync(context.RequestAborted);
+            }
+            await context.Response.WriteAsync(context.Connection.Id, context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+
+        using var client = preview ? HttpClientTransportFactory.CreatePreview(config, null)
+            : HttpClientTransportFactory.Create(config, new CookieContainer());
+        client.DefaultRequestVersion = HttpVersion.Version20;
+        client.DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+        using var first = await client.GetAsync($"{address}/hold", HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+        var firstConnection = first.Headers.GetValues("X-Connection").Single();
+        var second = client.GetStringAsync($"{address}/next", deadline.Token);
+        var opensMultiple = enableMultiple ?? true;
+        try
+        {
+            if (opensMultiple)
+                Assert.NotEqual(firstConnection, await second);
+            else
+                await Assert.ThrowsAsync<TimeoutException>(() => second.WaitAsync(TimeSpan.FromMilliseconds(750), deadline.Token));
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+        }
+        Assert.Equal(firstConnection, await first.Content.ReadAsStringAsync(deadline.Token));
+        if (!opensMultiple)
+            Assert.Equal(firstConnection, await second);
+    }
+
     [Fact]
     public async Task ConnectFailure_PropagatesTheSocketError()
     {
@@ -218,6 +307,27 @@ public class HttpClientConnectionTests
         var uri = $"http://127.0.0.1:{((IPEndPoint)reserved.LocalEndPoint!).Port}/";
         var failure = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync(uri, deadline.Token));
         Assert.Equal(SocketError.ConnectionRefused, Assert.IsType<SocketException>(failure.InnerException).SocketErrorCode);
+    }
+
+    private static Dictionary<string, string?> ValidClientSettings() => new()
+    {
+        [HttpClientSection + "ClientTimeoutInSeconds"] = "17",
+        [HttpClientSection + "PooledConnectionLifeTimeInSeconds"] = "60",
+        [HttpClientSection + "PooledConnectionIdleTimeoutInSeconds"] = "30",
+        [HttpClientSection + "MaxConnectionsPerServer"] = "10",
+        [HttpClientSection + "HeaderValidationMode"] = nameof(HeaderValidationMode.Lenient),
+        [HttpClientSection + "AllowHostOverride"] = "false"
+    };
+
+    private static HttpClientConfiguration LoadClientConfiguration(Dictionary<string, string?> settings, ILogger? logger = null)
+    {
+        using var host = new HostBuilder()
+            .ConfigureAppConfiguration((_, builder) => builder.AddInMemoryCollection(settings))
+            .ConfigureServices((_, services) => services.AddSingleton(logger ?? Mock.Of<ILogger>()))
+            .UseHttpClient()
+            .Build();
+        return Assert.IsType<HttpClientConfiguration>(
+            host.Services.GetRequiredService<IClientConfiguration<HttpRequest>>());
     }
 
     private static X509Certificate2 CreateCertificate()

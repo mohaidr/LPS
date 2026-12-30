@@ -16,6 +16,8 @@ namespace LPS.UI.Common.Options
         public int? PooledConnectionLifeTimeInSeconds { get; set; }
         public int? PooledConnectionIdleTimeoutInSeconds { get; set; }
         public int? MaxConnectionsPerServer { get; set; }
+        public bool? EnableMultipleHttp2Connections { get; set; }
+        public bool? AllowAutoRedirect { get; set; }
         public HeaderValidationMode? HeaderValidationMode { get; set; }
         public bool? AllowHostOverride { get; set; }
         public bool? AllowInvalidServerCertificates { get; set; }

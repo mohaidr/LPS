@@ -330,7 +330,9 @@ namespace LPS.UI.Common.Extensions
                 serverTimeHeader: options.ServerTimeHeader,
                 serverTimeFormat: options.ServerTimeFormat ?? ServerTimeFormat.Auto,
                 logRequestBody: options.LogRequestBody ?? false,
-                allowInvalidServerCertificates: options.AllowInvalidServerCertificates ?? false);
+                allowInvalidServerCertificates: options.AllowInvalidServerCertificates ?? false,
+                enableMultipleHttp2Connections: options.EnableMultipleHttp2Connections ?? true,
+                allowAutoRedirect: options.AllowAutoRedirect ?? true);
         }
 
 

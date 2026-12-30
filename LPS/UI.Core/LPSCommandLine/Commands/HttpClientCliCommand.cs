@@ -63,6 +63,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     PooledConnectionLifeTimeInSeconds = updatedClientOptions.PooledConnectionLifeTimeInSeconds ?? _clientOptions.Value.PooledConnectionLifeTimeInSeconds,
                     PooledConnectionIdleTimeoutInSeconds = updatedClientOptions.PooledConnectionIdleTimeoutInSeconds ?? _clientOptions.Value.PooledConnectionIdleTimeoutInSeconds,
                     ClientTimeoutInSeconds = updatedClientOptions.ClientTimeoutInSeconds ?? _clientOptions.Value.ClientTimeoutInSeconds,
+                    EnableMultipleHttp2Connections = _clientOptions.Value.EnableMultipleHttp2Connections,
+                    AllowAutoRedirect = _clientOptions.Value.AllowAutoRedirect,
                     HeaderValidationMode = updatedClientOptions.HeaderValidationMode ?? _clientOptions.Value.HeaderValidationMode,
                     AllowHostOverride = updatedClientOptions.AllowHostOverride ?? _clientOptions.Value.AllowHostOverride,
                     AllowInvalidServerCertificates = _clientOptions.Value.AllowInvalidServerCertificates,
@@ -90,6 +92,8 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     option.PooledConnectionLifeTimeInSeconds = clientOptions.PooledConnectionLifeTimeInSeconds;
                     option.PooledConnectionIdleTimeoutInSeconds = clientOptions.PooledConnectionIdleTimeoutInSeconds;
                     option.ClientTimeoutInSeconds = clientOptions.ClientTimeoutInSeconds;
+                    option.EnableMultipleHttp2Connections = clientOptions.EnableMultipleHttp2Connections;
+                    option.AllowAutoRedirect = clientOptions.AllowAutoRedirect;
                     option.HeaderValidationMode = clientOptions.HeaderValidationMode;
                     option.AllowHostOverride = clientOptions.AllowHostOverride;
                     option.AllowInvalidServerCertificates = clientOptions.AllowInvalidServerCertificates;

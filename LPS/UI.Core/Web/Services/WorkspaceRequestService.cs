@@ -46,6 +46,7 @@ public sealed class WorkspaceRequestService(
     IWorkspacePreviewCookies? previewCookies = null) : IWorkspaceRequestService, IWorkspaceSequenceRequestService
 {
     private const int MaximumBodyBytes = 1024 * 1024;
+    private const string RequestTimedOut = "The API request timed out.";
     private Func<HttpClientConfiguration, CookieContainer?, X509Certificate2?, HttpClient> CreatePreviewClient { get; }
         = HttpClientTransportFactory.CreatePreview;
 
@@ -200,7 +201,7 @@ public sealed class WorkspaceRequestService(
                     ValidatePreviewRequest(request);
                     HttpResponsePreview? preview = null;
                     double elapsed = 0;
-                    var status = await executor.ExecuteAsync(request, engine.SessionId, async (attempt, cancellation) =>
+                    var sendAttempt = async (int attempt, CancellationToken cancellation) =>
                     {
                         using var certificate = LoadCertificate(request);
                         using var certificateClient = certificate == null ? null
@@ -220,20 +221,39 @@ public sealed class WorkspaceRequestService(
                                 var previous = results[^1];
                                 var previousName = requests[results.Count - 1].Name;
                                 var previousLabel = string.IsNullOrWhiteSpace(previousName) ? $"page {results.Count}" : $"'{previousName}'";
-                                message += previous.Skipped
-                                    ? $" The preceding request {previousLabel} was skipped."
-                                    : $" The preceding request {previousLabel} returned HTTP {previous.StatusCode}" +
-                                        (previous.BodyBytes == 0 ? " with an empty response body." : ".");
+                                message += previous switch
+                                {
+                                    { Skipped: true } => $" The preceding request {previousLabel} was skipped.",
+                                    { Error: not null } => $" The preceding request {previousLabel} failed.",
+                                    _ => $" The preceding request {previousLabel} returned HTTP {previous.StatusCode}" +
+                                        (previous.BodyBytes == 0 ? " with an empty response body." : ".")
+                                };
                             }
                             throw new ArgumentException(message, exception);
                         }
                         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
                         {
-                            throw new TimeoutException("The API request timed out.");
+                            throw new TimeoutException(RequestTimedOut);
                         }
                         elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                         return preview.Response;
-                    }, token);
+                    };
+                    CommandExecutionStatus status;
+                    try
+                    {
+                        status = await executor.ExecuteAsync(request, engine.SessionId, sendAttempt, token);
+                    }
+                    catch (Exception exception) when (requests.Count > 1 &&
+                        exception is HttpRequestException or HttpIOException or TimeoutException)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var error = exception is TimeoutException ? RequestTimedOut
+                            : "The target API could not be reached or returned an invalid response.";
+                        diagnostics.LogWarning(exception, "Sequence preview request on page {PageNumber} failed.", results.Count + 1);
+                        results.Add(processor.CompleteRequest(new(null, "", "", new Dictionary<string, string[]>(),
+                            "", "text", 0, false, 0, Error: error)));
+                        continue;
+                    }
                     if (status == CommandExecutionStatus.Skipped)
                     {
                         results.Add(processor.CompleteRequest(SkippedResult(
