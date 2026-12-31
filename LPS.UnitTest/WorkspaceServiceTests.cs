@@ -1133,7 +1133,7 @@ public class WorkspaceServiceTests : IDisposable
             { "OtherRoot": { "Keep": true }, "LPSAppSettings": {
               "FileLogger": { "LogFilePath": "logs/lpslog.log", "ConsoleLogingLevel": 1, "EnableConsoleLogging": true, "DisableConsoleErrorLogging": true, "DisableFileLogging": false, "LoggingLevel": 0 },
               "Watchdog": { "MaxMemoryMB": 5000, "CoolDownMemoryMB": 4000, "MaxCPUPercentage": 80, "CoolDownCPUPercentage": 60, "CoolDownRetryTimeInMs": 100, "MaxConcurrentConnectionsCountPerHostName": 3000, "CoolDownConcurrentConnectionsCountPerHostName": 1500, "MaxCoolingPeriod": 30, "ResumeCoolingAfter": 90, "SuspensionMode": 0, "FutureOption": 42 },
-              "HttpClient": { "ClientTimeoutInSeconds": 60, "PooledConnectionLifeTimeInSeconds": 1500, "PooledConnectionIdleTimeoutInSeconds": 350, "MaxConnectionsPerServer": 3000, "EnableMultipleHttp2Connections": false, "AllowAutoRedirect": false, "HeaderValidationMode": "RawPassthrough", "AllowHostOverride": false, "AllowInvalidServerCertificates": true },
+              "HttpClient": { "ClientTimeoutInSeconds": 60, "PooledConnectionLifeTimeInSeconds": 1500, "PooledConnectionIdleTimeoutInSeconds": 350, "MaxConnectionsPerServer": 3000, "EnableMultipleHttp2Connections": false, "AllowAutoRedirect": false, "UseCookies": false, "HeaderValidationMode": "RawPassthrough", "AllowHostOverride": false, "AllowInvalidServerCertificates": true },
               "Dashboard": { "BuiltInDashboard": true, "Port": 8009, "RefreshRate": 3 },
               "InfluxDB": { "Enabled": false, "Url": "https://influx.example", "Token": "test-token", "Organization": "LPS", "Bucket": "LPS_Metrics" },
               "Cluster": { "GRPCPort": 5001 }
@@ -1173,6 +1173,7 @@ public class WorkspaceServiceTests : IDisposable
         Assert.True(httpClient.GetProperty("AllowInvalidServerCertificates").GetBoolean());
         Assert.False(httpClient.GetProperty("EnableMultipleHttp2Connections").GetBoolean());
         Assert.False(httpClient.GetProperty("AllowAutoRedirect").GetBoolean());
+        Assert.False(httpClient.GetProperty("UseCookies").GetBoolean());
         Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
     }
 

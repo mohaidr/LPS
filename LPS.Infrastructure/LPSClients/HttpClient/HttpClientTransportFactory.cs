@@ -26,7 +26,8 @@ internal static class HttpClientTransportFactory
             PooledConnectionLifetime = config.PooledConnectionLifetime,
             PooledConnectionIdleTimeout = config.PooledConnectionIdleTimeout,
             MaxConnectionsPerServer = config.MaxConnectionsPerServer,
-            UseCookies = cookies != null,
+            // Preview uses the tab's cookie choice, independently of load runs.
+            UseCookies = cookies != null && (preview || config.UseCookies),
             CookieContainer = cookies ?? new CookieContainer(),
             // Test API shows the original redirect response instead of following it.
             AllowAutoRedirect = !preview && config.AllowAutoRedirect,

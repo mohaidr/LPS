@@ -39,6 +39,7 @@ namespace LPS.Infrastructure.Common.Interfaces
         public TimeSpan Timeout { get; }
         public bool EnableMultipleHttp2Connections { get; }
         public bool AllowAutoRedirect { get; }
+        public bool UseCookies { get; }
         /// <summary>
         /// NEW: Controls how request/content headers are validated/applied by the header service.
         /// </summary>

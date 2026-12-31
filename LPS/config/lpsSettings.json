@@ -27,6 +27,7 @@
       "MaxConnectionsPerServer": 3000,
       "EnableMultipleHttp2Connections": true,
       "AllowAutoRedirect": true,
+      "UseCookies": true,
       "HeaderValidationMode": "RawPassthrough",
       "AllowHostOverride": false,
       "AllowInvalidServerCertificates": false

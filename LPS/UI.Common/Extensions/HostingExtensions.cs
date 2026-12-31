@@ -332,7 +332,8 @@ namespace LPS.UI.Common.Extensions
                 logRequestBody: options.LogRequestBody ?? false,
                 allowInvalidServerCertificates: options.AllowInvalidServerCertificates ?? false,
                 enableMultipleHttp2Connections: options.EnableMultipleHttp2Connections ?? true,
-                allowAutoRedirect: options.AllowAutoRedirect ?? true);
+                allowAutoRedirect: options.AllowAutoRedirect ?? true,
+                useCookies: options.UseCookies ?? true);
         }
 
 

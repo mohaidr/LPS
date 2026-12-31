@@ -197,11 +197,12 @@ public class HttpClientConnectionTests
     }
 
     [Theory]
-    [InlineData(null)]
-    [InlineData(false)]
-    public async Task Redirects_RespectRunSettingsButPreviewShowsTheFirstResponse(bool? allowAutoRedirect)
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, false)]
+    public async Task Redirects_RespectRunSettingsButPreviewShowsTheFirstResponse(bool includeSection, bool? allowAutoRedirect)
     {
-        var settings = ValidClientSettings();
+        var settings = includeSection ? ValidClientSettings() : new Dictionary<string, string?>();
         if (allowAutoRedirect.HasValue)
             settings[HttpClientSection + "AllowAutoRedirect"] = allowAutoRedirect.Value.ToString();
         var config = LoadClientConfiguration(settings);
@@ -234,6 +235,57 @@ public class HttpClientConnectionTests
         using var previewResponse = await preview.GetAsync($"{address}/start", deadline.Token);
         Assert.Equal(HttpStatusCode.TemporaryRedirect, previewResponse.StatusCode);
         Assert.Equal("/final", previewResponse.Headers.Location?.OriginalString);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, false)]
+    public async Task Cookies_UseTheRunSettingOrPreviewToggleAndKeepManualHeaders(bool includeSection, bool? useCookies)
+    {
+        var settings = includeSection ? ValidClientSettings() : new Dictionary<string, string?>();
+        if (useCookies.HasValue)
+            settings[HttpClientSection + "UseCookies"] = useCookies.Value.ToString();
+        var config = LoadClientConfiguration(settings);
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.MapGet("/set", (HttpContext context) =>
+        {
+            context.Response.Cookies.Append("state", "stored");
+            return Results.NoContent();
+        });
+        app.MapGet("/echo", (HttpContext context) => context.Request.Headers.Cookie.ToString());
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+
+        using var run = HttpClientTransportFactory.Create(config, new CookieContainer());
+        using var preview = HttpClientTransportFactory.CreatePreview(config, new CookieContainer());
+        using var previewWithoutCookies = HttpClientTransportFactory.CreatePreview(config, null);
+        await CheckCookiesAsync(run, useCookies ?? true);
+        await CheckCookiesAsync(preview, true);
+        await CheckCookiesAsync(previewWithoutCookies, false);
+
+        async Task CheckCookiesAsync(HttpClient client, bool expectAutomatic)
+        {
+            using var set = await client.GetAsync($"{address}/set", deadline.Token);
+            Assert.Equal(HttpStatusCode.NoContent, set.StatusCode);
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{address}/echo");
+            Assert.True(request.Headers.TryAddWithoutValidation("Cookie", "manual=sent"));
+            using var response = await client.SendAsync(request, deadline.Token);
+            response.EnsureSuccessStatusCode();
+            var sent = await response.Content.ReadAsStringAsync(deadline.Token);
+            Assert.Contains("manual=sent", sent);
+            if (expectAutomatic)
+                Assert.Contains("state=stored", sent);
+            else
+                Assert.Equal("manual=sent", sent);
+        }
     }
 
     [Theory]
