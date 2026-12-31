@@ -33,7 +33,9 @@ internal static class HttpClientTransportFactory
             AllowAutoRedirect = !preview && config.AllowAutoRedirect,
             MaxAutomaticRedirections = 5,
             EnableMultipleHttp2Connections = config.EnableMultipleHttp2Connections,
-            AutomaticDecompression = DecompressionMethods.All,
+            AutomaticDecompression = preview || config.EnableAutomaticDecompression
+                ? DecompressionMethods.All
+                : DecompressionMethods.None,
             SslOptions =
             {
                 RemoteCertificateValidationCallback = config.AllowInvalidServerCertificates

@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using LPS.Domain;
 using LPS.Domain.Common.Interfaces;
 using LPS.Domain.LPSRequest.LPSHttpRequest;
@@ -285,6 +287,63 @@ public class HttpClientConnectionTests
                 Assert.Contains("state=stored", sent);
             else
                 Assert.Equal("manual=sent", sent);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Compression_DefaultsOnAndCanBeDisabledForRuns(bool includeSection, bool? enabled)
+    {
+        var settings = includeSection ? ValidClientSettings() : new Dictionary<string, string?>();
+        if (enabled.HasValue)
+            settings[HttpClientSection + "EnableAutomaticDecompression"] = enabled.Value.ToString();
+        var config = LoadClientConfiguration(settings);
+
+        var decoded = Encoding.UTF8.GetBytes(new string('x', 1024));
+        using var compressed = new MemoryStream();
+        using (var gzip = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen: true))
+            gzip.Write(decoded);
+        var encoded = compressed.ToArray();
+        var acceptEncoding = new ConcurrentQueue<string>();
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.Run(async context =>
+        {
+            acceptEncoding.Enqueue(context.Request.Headers.AcceptEncoding.ToString());
+            context.Response.Headers.ContentEncoding = "gzip";
+            await context.Response.Body.WriteAsync(encoded, context.RequestAborted);
+        });
+        await app.StartAsync(deadline.Token);
+        var address = app.Services.GetRequiredService<IServer>().Features
+            .Get<IServerAddressesFeature>()!.Addresses.Single();
+
+        using var run = HttpClientTransportFactory.Create(config, new CookieContainer());
+        using var preview = HttpClientTransportFactory.CreatePreview(config, null);
+        await CheckResponseAsync(run, enabled ?? true);
+        await CheckResponseAsync(preview, automatic: true);
+        if (enabled == false)
+            await CheckResponseAsync(run, automatic: false, explicitHeader: true);
+
+        async Task CheckResponseAsync(HttpClient client, bool automatic, bool explicitHeader = false)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, address);
+            if (explicitHeader)
+                request.Headers.AcceptEncoding.ParseAdd("gzip");
+            using var response = await client.SendAsync(request, deadline.Token);
+            response.EnsureSuccessStatusCode();
+            Assert.True(acceptEncoding.TryDequeue(out var observed));
+            if (automatic)
+                Assert.Contains("gzip", observed.Split(',', StringSplitOptions.TrimEntries));
+            else
+                Assert.Equal(explicitHeader ? "gzip" : "", observed);
+            Assert.Equal(automatic ? decoded : encoded, await response.Content.ReadAsByteArrayAsync(deadline.Token));
         }
     }
 

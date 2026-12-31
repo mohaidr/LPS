@@ -28,6 +28,7 @@
       "EnableMultipleHttp2Connections": true,
       "AllowAutoRedirect": true,
       "UseCookies": true,
+      "EnableAutomaticDecompression": true,
       "HeaderValidationMode": "RawPassthrough",
       "AllowHostOverride": false,
       "AllowInvalidServerCertificates": false

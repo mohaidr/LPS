@@ -44,7 +44,8 @@ namespace LPS.Infrastructure.LPSClients
             bool allowInvalidServerCertificates = false,
             bool enableMultipleHttp2Connections = true,
             bool allowAutoRedirect = true,
-            bool useCookies = true)
+            bool useCookies = true,
+            bool enableAutomaticDecompression = true)
         {
             PooledConnectionLifetime = pooledConnectionLifetime;
             PooledConnectionIdleTimeout = pooledConnectionIdleTimeout;
@@ -53,6 +54,7 @@ namespace LPS.Infrastructure.LPSClients
             EnableMultipleHttp2Connections = enableMultipleHttp2Connections;
             AllowAutoRedirect = allowAutoRedirect;
             UseCookies = useCookies;
+            EnableAutomaticDecompression = enableAutomaticDecompression;
             HeaderMode = headerMode;
             AllowHostOverride = allowHostOverride;
             AllowInvalidServerCertificates = allowInvalidServerCertificates;
@@ -73,6 +75,7 @@ namespace LPS.Infrastructure.LPSClients
         public bool EnableMultipleHttp2Connections { get; } = true;
         public bool AllowAutoRedirect { get; } = true;
         public bool UseCookies { get; } = true;
+        public bool EnableAutomaticDecompression { get; } = true;
 
         /// <summary>
         /// NEW: Controls how request/content headers are validated/applied by the header service.

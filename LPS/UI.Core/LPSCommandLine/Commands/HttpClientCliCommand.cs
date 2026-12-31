@@ -66,6 +66,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     EnableMultipleHttp2Connections = _clientOptions.Value.EnableMultipleHttp2Connections,
                     AllowAutoRedirect = _clientOptions.Value.AllowAutoRedirect,
                     UseCookies = _clientOptions.Value.UseCookies,
+                    EnableAutomaticDecompression = _clientOptions.Value.EnableAutomaticDecompression,
                     HeaderValidationMode = updatedClientOptions.HeaderValidationMode ?? _clientOptions.Value.HeaderValidationMode,
                     AllowHostOverride = updatedClientOptions.AllowHostOverride ?? _clientOptions.Value.AllowHostOverride,
                     AllowInvalidServerCertificates = _clientOptions.Value.AllowInvalidServerCertificates,
@@ -96,6 +97,7 @@ namespace LPS.UI.Core.LPSCommandLine.Commands
                     option.EnableMultipleHttp2Connections = clientOptions.EnableMultipleHttp2Connections;
                     option.AllowAutoRedirect = clientOptions.AllowAutoRedirect;
                     option.UseCookies = clientOptions.UseCookies;
+                    option.EnableAutomaticDecompression = clientOptions.EnableAutomaticDecompression;
                     option.HeaderValidationMode = clientOptions.HeaderValidationMode;
                     option.AllowHostOverride = clientOptions.AllowHostOverride;
                     option.AllowInvalidServerCertificates = clientOptions.AllowInvalidServerCertificates;

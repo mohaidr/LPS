@@ -1152,6 +1152,7 @@ public class WorkspaceServiceTests : IDisposable
         Assert.Equal(250, loaded.Settings.LiveMetrics.PublishIntervalMs);
         loaded.Settings.Watchdog.MaxMemoryMB = 6000;
         loaded.Settings.InfluxDB.Enabled = true;
+        loaded.Settings.HttpClient.EnableAutomaticDecompression = true;
 
         var saved = await service.SaveAsync(loaded.Settings, CancellationToken.None);
 
@@ -1174,6 +1175,7 @@ public class WorkspaceServiceTests : IDisposable
         Assert.False(httpClient.GetProperty("EnableMultipleHttp2Connections").GetBoolean());
         Assert.False(httpClient.GetProperty("AllowAutoRedirect").GetBoolean());
         Assert.False(httpClient.GetProperty("UseCookies").GetBoolean());
+        Assert.True(httpClient.GetProperty("EnableAutomaticDecompression").GetBoolean());
         Assert.Empty(Directory.GetFiles(_directory, "*.tmp"));
     }
 
